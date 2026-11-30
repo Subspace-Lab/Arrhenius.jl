@@ -82,6 +82,16 @@ Many original Cantera constants predate surviving issue/PR records. Where motiva
 | RHS, energy, negative species | Species/energy equations algebraically equivalent for nonnegative ideal-gas states; negative Y clipped before kinetics. | Signed composition reaches kinetics; mass/volume variables are part of state. | OpenSMOKE++ framework paper ([DOI](https://doi.org/10.1016/j.cpc.2015.02.014)). | [Cantera RHS](https://github.com/Cantera/cantera/blob/726522be4e2a13454d8415b7ef799d621f665cf3/src/zeroD/IdealGasReactor.cpp#L70-L120); native [Reactors.jl](https://github.com/Subspace-Lab/Arrhenius.jl/blob/78ab438/src/Reactors.jl#L135-L185). | Same algebra in ordinary states; negative species and integrated variables differ. | Reactor RHS/case tests; no negative-state cross-code fixture. |
 | Equilibrium algorithm | One native method with its own initialization and bounded outer temperature solve. | `auto` dispatch tries ChemEquil, then VCS, then Gibbs minimization. | Cross-code equilibrium was outside the 1-D survey. | [Cantera dispatch](https://github.com/Cantera/cantera/blob/726522be4e2a13454d8415b7ef799d621f665cf3/src/thermo/ThermoPhase.cpp#L1324-L1371); native [Equilibrium.jl](https://github.com/Subspace-Lab/Arrhenius.jl/blob/78ab438/src/Equilibrium.jl#L200-L280). | Different algorithms/stopping criteria; no general equivalence claim. | Native equilibrium tests; Cantera's multiple paths complicate comparison. |
 
+## Premixed burner boundary derivatives
+
+Cantera's localized Jacobian evaluation omits adjacent-species derivatives in burner
+boundary rows. The compatibility preset reproduces this omission to preserve fixed-temperature
+burner solver counts. Native Newton retains the full burner boundary blocks because omitting
+them increased the adaptive H₂/O₂ burner solve from 52 to 2,354 Jacobian evaluations in the
+boundary-block ablation. Free flames retain the Cantera endpoint approximation in `:auto` mode.
+See [PR #73 (ce6eb0ac)](https://github.com/Subspace-Lab/Arrhenius.jl/pull/73) and
+[Cantera OneDim::evalJacobian](https://github.com/Cantera/cantera/blob/726522be4e2a13454d8415b7ef799d621f665cf3/src/oneD/OneDim.cpp).
+
 ## References
 
 Publication records below are linked to DOI/publisher records and transcribed from DOI metadata. Code and PR links above evidence implementation; these papers provide algorithm lineage or software context.

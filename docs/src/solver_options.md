@@ -13,7 +13,7 @@ solve! adaptively refines a grid by default. Common controls are:
 - max_points and max_time_steps: bounds for the solve.
 - initial_time_step, time_step_growth_factor, and time_step_growth_strategy: pseudo-time stepping controls.
 - time_step_callback and time_step_regrid: observe or recover from stalled time stepping.
-- jacobian_mode=:auto or :finite_difference: use the analytic or numerical Jacobian path where available.
+- Premixed flames default to `jacobian_mode=:auto`, which uses the hybrid analytic Jacobian where supported. Select `:finite_difference` for numerical columns or `:analytic` for residual-faithful species columns.
 - auto=true: for FreeFlame, use a staged solve and domain expansion; counterflow solvers use their own recovery sequence.
 
 Refinement settings and supported controls vary by flame family. Consult the corresponding constructor and solve! docstrings in the [API reference](api.md).
@@ -43,8 +43,12 @@ The resolved Newton preset for every listed kind is:
 | `CounterflowDiffusionFlame` | `:auto` | No | `true` | Existing counterflow recovery sequence |
 | `CounterflowPremixedFlame`, `CounterflowTwinPremixedFlame`, `ImpingingJet` | `:auto` | No | `true` | Existing premixed-counterflow recovery sequence |
 
-For every listed kind, `cantera_compatible=false` retains the current Jacobian,
-Newton, and solve-path defaults.
+Premixed flames use native Newton settings and the native solve path by default.
+Their `:auto` Jacobian retains the Cantera free-flame endpoint approximation and
+includes adjacent-species derivatives in burner boundary rows. The compatibility
+preset (also selected by `auto=true`) omits those burner blocks for eligible
+mixture-averaged, mole-gradient solves and selects the Newton settings and solve
+path shown above.
 
 ## Transport
 
