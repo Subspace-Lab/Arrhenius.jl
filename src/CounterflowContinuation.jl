@@ -1,7 +1,6 @@
 """Fixed-grid pseudo-arclength predictor-corrector for counterflow flames.
 Supported parameters: fuel_mass_flux, oxidizer_mass_flux, pressure, inlet_flux_scale (proportional scaling of both inlet mass fluxes), or control_temperature for a controlled diffusion flame.
-The bordered correction retains the banded flame Jacobian and uses a scalar
-Schur complement. The initial flame must be converged; no grid refinement is
+The bordered correction uses banded block elimination with deflation near a simple fold. The initial flame must be converged; no grid refinement is
 performed during tracing.
 """
 struct CounterflowContinuationPoint
@@ -23,6 +22,120 @@ struct CounterflowContinuationPoint
     fuel_mass_flux::Float64
     oxidizer_mass_flux::Float64
     inlet_flux_base::Tuple{Float64,Float64}
+end
+
+function _continuation_factor!(w, bw, n)
+    copyto!(w.jacobian, w.band)
+    for shifted in (false, true)
+        if shifted
+            # Only the inverse solves use a shift. DBE residuals use the original A.
+            copyto!(w.band, w.jacobian)
+            scale = maximum(abs, @view(w.band[bw+1:end, :]))
+            shift = sqrt(eps(Float64)) * (iszero(scale) ? 1.0 : scale)
+            @views w.band[2bw+1, :] .+= shift
+        end
+        try
+            _, piv = LAPACK.gbtrf!(bw, bw, n, w.band)
+            return piv, shifted
+        catch err
+            # Julia's gbtrf! reports a positive LAPACK info as LAPACKException.
+            (err isa SingularException || (err isa LAPACKException && err.info > 0)) || rethrow()
+        end
+    end
+    return nothing
+end
+
+function _banded_matvec!(y, ab, kl, ku, x)
+    fill!(y, 0)
+    diag = kl + ku + 1
+    @inbounds for j in eachindex(x)
+        for i in max(1, j-ku):min(length(y), j+kl)
+            y[i] += ab[diag+i-j, j] * x[j]
+        end
+    end
+    return y
+end
+
+function _continuation_dbe_workspace(n)
+    return (phi=zeros(n), psi=zeros(n), w1=zeros(n), w2=zeros(n), product=zeros(n),
+            residual=zeros(n), solves=Ref(0))
+end
+
+"""Solve [A b; c' d] [x; dp] = [f; g] by deflating one small singular value."""
+function _bordered_solve_chan_dbe!(x, ab, lu_band, piv, kl, ku, f, b, c, d, g, work)
+    (; phi, psi, w1, w2, product, residual, solves) = work
+    solves[] = 0
+    function solve_band!(trans, v)
+        solves[] += 1
+        LAPACK.gbtrs!(trans, kl, ku, length(v), lu_band, piv, v)
+    end
+
+    # At a simple fold, c has a nonzero projection onto the right null vector.
+    copyto!(phi, c)
+    iszero(norm(phi, Inf)) && fill!(phi, 1.0)
+    normalize!(phi)
+    for _ in 1:2
+        copyto!(psi, phi)
+        solve_band!('T', psi)
+        normalize!(psi)
+        copyto!(phi, psi)
+        solve_band!('N', phi)
+        normalize!(phi)
+    end
+
+    function solve_deflated!(v, rhs)
+        along_left = dot(psi, rhs)
+        @. v = rhs - along_left * psi
+        solve_band!('N', v)
+        along_right = dot(phi, v)
+        @. v -= along_right * phi
+    end
+    solve_deflated!(w2, b)
+    _banded_matvec!(product, ab, kl, ku, w2)
+    @. product = b - product
+    a12 = dot(psi, product)
+    a22 = d - dot(c, w2)
+    _banded_matvec!(product, ab, kl, ku, phi)
+    a11, a21 = dot(psi, product), dot(c, phi)
+
+    # Factor the exact 2-by-2 border with partial pivoting, once for both RHSs.
+    swap_rows = abs(a21) > abs(a11)
+    if swap_rows
+        a11, a21 = a21, a11
+        a12, a22 = a22, a12
+    end
+    iszero(a11) && throw(SingularException(1))
+    multiplier = a21 / a11
+    pivot = a22 - multiplier * a12
+    iszero(pivot) && throw(SingularException(2))
+
+    dp = 0.0
+    copyto!(residual, f)
+    border_rhs = g
+    rhs_norm = max(norm(f, Inf), abs(g))
+    for pass in 1:2
+        solve_deflated!(w1, residual)
+        _banded_matvec!(product, ab, kl, ku, w1)
+        @. product = residual - product
+        h1, h2 = dot(psi, product), border_rhs - dot(c, w1)
+        if swap_rows
+            h1, h2 = h2, h1
+        end
+        delta = (h2 - multiplier * h1) / pivot
+        alpha = (h1 - a12 * delta) / a11
+        @. w1 = w1 - delta * w2 + alpha * phi
+        if pass == 2
+            x .+= w1
+            return dp + delta
+        end
+        dp = delta
+        _banded_matvec!(product, ab, kl, ku, w1)
+        @. residual = f - product - b * dp
+        border_rhs = g - dot(c, w1) - d * dp
+        copyto!(x, w1)
+        max(norm(residual, Inf), abs(border_rhs)) <= 1e-11 * rhs_norm && break
+    end
+    return dp
 end
 
 """One fixed-grid solution produced by Cantera-style two-point control."""
@@ -187,61 +300,192 @@ function _continuation_set_parameter!(f,name::Symbol,value,fluxbase=nothing)
     f.converged=false; value
 end
 
-function _continuation_border_solve!(f,w,u,p,parameter,r,fp,rhs,z,analytic=true,fluxbase=nothing)
-    _continuation_set_parameter!(f,parameter,p,fluxbase)
-    counterflow_residual!(r,f,u,w)
-    _counterflow_jacobian!(f,u,w,r;analytic)
-    bw=2size(u,1)-1
-    _,piv=LinearAlgebra.LAPACK.gbtrf!(bw,bw,length(u),w.band)
-    copyto!(rhs,vec(r)); rhs .*= -1
-    LinearAlgebra.LAPACK.gbtrs!('N',bw,bw,length(u),w.band,piv,rhs)
-    dp=sqrt(eps(Float64))*max(abs(p),1.0)
-    _continuation_set_parameter!(f,parameter,p+dp,fluxbase)
-    counterflow_residual!(fp,f,u,w); fp .= (fp .- r)./dp
-    _continuation_set_parameter!(f,parameter,p,fluxbase)
-    copyto!(z,vec(fp)); LinearAlgebra.LAPACK.gbtrs!('N',bw,bw,length(u),w.band,piv,z)
-    return r
+Base.@kwdef mutable struct _ContinuationStats
+    accepted_steps::Int = 0
+    rejected_steps::Int = 0
+    corrector_iters::Int = 0
+    jacobian_evals::Int = 0
+    linear_solves::Int = 0
+    deflated_solves::Int = 0
+    turning_points::Int = 0
+    termination_reason::Symbol = :not_run
 end
 
-function _continuation_correct!(f,w,u0,p0,tu,tp,parameter,weights,qscale,ds;
-        tolerance=1e-8,maxiters=18,analytic=true,fluxbase=nothing)
-    u=copy(u0); p=p0; B,N=size(u); r=similar(u); fp=similar(u)
-    rhs=Vector{Float64}(undef,length(u)); z=similar(rhs)
-    pred=u0 .+ ds.*tu; ppred=p0+ds*tp
-    cu=tu ./ reshape(weights.^2,B,1); cp=tp/qscale^2
-    merit0=Inf
-    for it in 1:maxiters
-        _continuation_border_solve!(f,w,u,p,parameter,r,fp,rhs,z,analytic,fluxbase)
-        g=sum(tu .* (u .- pred) ./ reshape(weights.^2,B,1))+tp*(p-ppred)/qscale^2
-        rn=norm(r,Inf)
-        rn<=tolerance && abs(g)<=tolerance*max(1.,ds) && return (u,p,rn,it)
-        denom=cp-dot(vec(cu),z)
-        abs(denom)>eps(Float64)*max(1.,abs(cp)) || return nothing
-        dp=(-g-dot(vec(cu),rhs))/denom
-        du=reshape(rhs .- z.*dp,B,N); accepted=false; alpha=1.
-        for _ in 1:8
-            un=u .+ alpha.*du; pn=p+alpha*dp
-            if pn>0
-                _continuation_set_parameter!(f,parameter,pn,fluxbase); counterflow_residual!(fp,f,un,w)
-                gn=sum(tu .* (un .- pred) ./ reshape(weights.^2,B,1))+tp*(pn-ppred)/qscale^2
-                merit=hypot(norm(fp,Inf),abs(gn))
-                if isfinite(merit) && (merit<merit0 || merit<=(1-1e-4*alpha)*hypot(rn,abs(g)))
-                    u=un; p=pn; merit0=merit; accepted=true; break
-                end
-            end
-            alpha*=.5
+const _CONTINUATION_STATS = WeakKeyDict{CounterflowDiffusionFlame,_ContinuationStats}()
+const _CONTINUATION_STATS_LOCK = ReentrantLock()
+
+"""Work performed by the most recent pseudo-arclength trace on this flame."""
+function continuation_stats(f)
+    s = lock(_CONTINUATION_STATS_LOCK) do
+        get(_CONTINUATION_STATS, _continuation_base(f), _ContinuationStats())
+    end
+    return (; steps=s.accepted_steps+s.rejected_steps, s.accepted_steps, s.rejected_steps,
+            s.corrector_iters, s.jacobian_evals, s.linear_solves, s.deflated_solves,
+            s.turning_points, s.termination_reason)
+end
+
+function _continuation_workspace(u)
+    z = Vector{Float64}(undef, length(u))
+    return (; u=similar(u), trial=similar(u), pred=similar(u), cu=similar(u),
+            r=similar(u), fp=similar(u), rhs=similar(z), z, dbe=_continuation_dbe_workspace(length(u)))
+end
+
+function _continuation_fp!(fp, r, f, w, u, p, parameter, fluxbase)
+    h = sqrt(eps(Float64))*max(abs(p), 1.0)
+    _continuation_set_parameter!(f, parameter, p+h, fluxbase)
+    counterflow_residual!(fp, f, u, w)
+    @. fp = (fp-r)/h
+    _continuation_set_parameter!(f, parameter, p, fluxbase)
+end
+
+function _continuation_constraint(u, p, pred, ppred, cu, cp)
+    g = cp*(p-ppred)
+    @inbounds for i in eachindex(u, pred, cu)
+        g += cu[i]*(u[i]-pred[i])
+    end
+    return g
+end
+
+function _continuation_deflated_step!(s, work, w, piv, bw, fvec, cp, g)
+    s.deflated_solves += 1
+    try
+        return _bordered_solve_chan_dbe!(work.rhs, w.jacobian, w.band, piv, bw, bw,
+            fvec, vec(work.fp), vec(work.cu), cp, g, work.dbe)
+    finally
+        s.linear_solves += work.dbe.solves[]
+    end
+end
+
+function _continuation_newton_step!(s, work, w, piv, shifted, bw, cp, g)
+    (; r, fp, rhs, z, cu) = work
+    n = length(r)
+    if !shifted
+        rhs .= .-vec(r)
+        copyto!(z, vec(fp))
+        LinearAlgebra.LAPACK.gbtrs!('N', bw, bw, n, w.band, piv, rhs)
+        LinearAlgebra.LAPACK.gbtrs!('N', bw, bw, n, w.band, piv, z)
+        s.linear_solves += 2
+        cz = dot(vec(cu), z)
+        denom = cp-cz
+        zmax = norm(z, Inf)
+        if isfinite(denom) && abs(denom) > 1e-10*max(abs(cp), abs(cz), 1.0) &&
+                isfinite(zmax) && zmax <= 1e8*max(norm(fp, Inf), 1.0)
+            dp = (-g-dot(vec(cu), rhs))/denom
+            @. rhs -= z*dp
+            isfinite(dp) && all(isfinite, rhs) && return dp
         end
-        accepted || return nothing
+    end
+    # The right hand side must survive the solve for the refinement residual.
+    fvec = vec(work.trial)
+    fvec .= .-vec(r)
+    return _continuation_deflated_step!(s, work, w, piv, bw, fvec, cp, -g)
+end
+
+function _continuation_correct!(f, w, work, s, u0, p0, tu, tp, parameter, weights, qscale, ds;
+        tolerance, maxiters, analytic, fluxbase, jacobian_age)
+    (; u, trial, pred, cu, r, fp, rhs) = work
+    @. pred = u0 + ds*tu
+    ppred = p0 + ds*tp
+    isfinite(ppred) && ppred > 0 && all(isfinite, pred) && all(>(0), @view(pred[1,:])) || return nothing
+    copyto!(u, pred)
+    p = ppred
+    @. cu = tu / weights^2
+    cp = tp/qscale^2
+    bw = 2size(u,1)-1
+    jac_age::Int = 0
+    piv = w.pivots
+    shifted = false
+    for it in 1:maxiters
+        s.corrector_iters += 1
+        refresh = it == 1 || jac_age == 0 || jac_age >= jacobian_age
+        while true
+            _continuation_set_parameter!(f, parameter, p, fluxbase)
+            counterflow_residual!(r, f, u, w)
+            rn = norm(r, Inf)
+            g = _continuation_constraint(u, p, pred, ppred, cu, cp)
+            rn <= tolerance && abs(g) <= tolerance*max(1.,ds) && return (u,p,rn,it)
+            if refresh
+                _counterflow_jacobian!(f, u, w, r; analytic)
+                s.jacobian_evals += 1
+                factor = _continuation_factor!(w, bw, length(u))
+                isnothing(factor) && return nothing
+                piv, shifted = factor
+                jac_age = 0
+            end
+            _continuation_fp!(fp, r, f, w, u, p, parameter, fluxbase)
+            dp = try
+                _continuation_newton_step!(s, work, w, piv, shifted, bw, cp, g)
+            catch err
+                err isa SingularException || rethrow()
+                NaN
+            end
+            du = reshape(rhs, size(u))
+            merit_prev = hypot(rn, g)
+            accepted = false
+            alpha = 1.0
+            for _ in 1:8
+                pn = p + alpha*dp
+                @. trial = u + alpha*du
+                if isfinite(pn) && pn > 0 && all(isfinite, trial) && all(>(0), @view(trial[1,:]))
+                    _continuation_set_parameter!(f, parameter, pn, fluxbase)
+                    counterflow_residual!(fp, f, trial, w)
+                    gn = _continuation_constraint(trial, pn, pred, ppred, cu, cp)
+                    merit_new = hypot(norm(fp,Inf), gn)
+                    if merit_new < merit_prev
+                        copyto!(u, trial)
+                        p = pn
+                        stalled = jac_age > 0 && merit_new > 0.5*merit_prev
+                        jac_age = stalled ? 0 : jac_age+1
+                        accepted = true
+                        break
+                    end
+                end
+                alpha *= 0.5
+            end
+            accepted && break
+            refresh && return nothing
+            refresh = true  # Retry this iterate with a fresh factorization.
+        end
     end
     return nothing
 end
 
-function _continuation_tangent!(f,w,u,p,parameter,weights,qscale;analytic=true,fluxbase=nothing,direction=1)
-    r=similar(u); fp=similar(u); rhs=Vector{Float64}(undef,length(u)); z=similar(rhs)
-    _continuation_border_solve!(f,w,u,p,parameter,r,fp,rhs,z,analytic,fluxbase)
-    du=direction.*reshape(-z,size(u)); tp=Float64(direction)
-    nt=sqrt(sum((du./weights).^2)+(tp/qscale)^2); du./=nt; tp/=nt
-    return du,tp
+function _continuation_tangent!(f, w, work, s, u, p, parameter, weights, qscale;
+        analytic, fluxbase, direction)
+    (; r, fp, z) = work
+    bw = 2size(u,1)-1
+    _counterflow_jacobian!(f, u, w, r; analytic)
+    s.jacobian_evals += 1
+    factor = _continuation_factor!(w, bw, length(u))
+    isnothing(factor) && error("initial continuation tangent has a singular Jacobian even after shifting")
+    piv, shifted = factor
+    _continuation_fp!(fp, r, f, w, u, p, parameter, fluxbase)
+    copyto!(z, vec(fp))
+    LinearAlgebra.LAPACK.gbtrs!('N', bw, bw, length(u), w.band, piv, z)
+    s.linear_solves += 1
+    tp = Float64(direction)
+    if shifted || !all(isfinite,z) || norm(z,Inf) > 1e8*max(1.0,norm(fp,Inf))
+        # At a fold dp may vanish. Orient the homogeneous tangent by a state
+        # row instead of fixing dp, which would leave a singular bordered system.
+        c = vec(work.cu)
+        if all(isfinite,z) && norm(z) > 0
+            c .= (-direction/norm(z)) .* z
+        else
+            fill!(c, inv(sqrt(length(c))))
+        end
+        fill!(r, 0)
+        tp = _continuation_deflated_step!(s, work, w, piv, bw, vec(r), 0.0, 1.0)
+        du = reshape(copy(work.rhs), size(u))
+        if !iszero(tp) && sign(tp) != direction
+            du .*= -1
+            tp = -tp
+        end
+    else
+        du = reshape(-direction .* z, size(u))
+    end
+    nt = sqrt(sum(abs2, du ./ weights) + (tp/qscale)^2)
+    du ./= nt
+    return du, tp/nt
 end
 
 _continuation_base(f) = f isa CounterflowDiffusionFlame ? f : f.flow
@@ -324,22 +568,40 @@ function _continuation_point(f,p,u,rn,arc,turn,tu,tp,step,mind,maxd,qs,ss,fb)
         b.pressure,b.fuel_mass_flux,b.oxidizer_mass_flux,fb)
 end
 
+function _continuation_stop(point, min_temperature, parameter_bounds)
+    if !isnothing(min_temperature) && point.max_temperature < min_temperature
+        return :min_temperature
+    elseif !isnothing(parameter_bounds) && !(parameter_bounds[1] <= point.parameter <= parameter_bounds[2])
+        return :parameter_bounds
+    end
+    return :steps
+end
+
 """Trace or restart a fixed-grid branch with a bordered pseudo-arclength Newton corrector."""
 function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothing,min_ds=nothing,max_ds=nothing,
-        tolerance=1e-8,max_corrector_iters=18,parameter_scale=nothing,state_scale=nothing,analytic=true,direction=1)
+        tolerance=1e-8,max_corrector_iters=18,parameter_scale=nothing,state_scale=nothing,analytic=true,direction=1,
+        jacobian_age::Int=5, target_corrector_iters::Int=5, stop_after_turning_points::Union{Nothing,Int}=nothing,
+        steps_after_turning_point::Int=0, min_temperature::Union{Nothing,Real}=nothing,
+        parameter_bounds::Union{Nothing,Tuple{Real,Real}}=nothing)
     (f isa CounterflowDiffusionFlame || f isa CounterflowPremixedFlame || f isa CounterflowTwinPremixedFlame) ||
         throw(ArgumentError("pseudo-arclength is implemented for diffusion, opposed premixed, and twin premixed flames"))
+    jacobian_age >= 0 || throw(ArgumentError("jacobian_age must be nonnegative"))
+    target_corrector_iters >= 1 || throw(ArgumentError("target_corrector_iters must be positive"))
+    max_corrector_iters >= 1 || throw(ArgumentError("max_corrector_iters must be positive"))
+    isnothing(stop_after_turning_points) || stop_after_turning_points >= 1 ||
+        throw(ArgumentError("stop_after_turning_points must be positive"))
+    steps_after_turning_point >= 0 || throw(ArgumentError("steps_after_turning_point must be nonnegative"))
+    isnothing(parameter_bounds) || parameter_bounds[1] < parameter_bounds[2] ||
+        throw(ArgumentError("parameter_bounds must be ordered (pmin, pmax)"))
+    isnothing(min_temperature) || isfinite(min_temperature) || throw(ArgumentError("min_temperature must be finite"))
+    direction in (-1,1) || throw(ArgumentError("direction must be -1 or 1"))
+    steps>=1 || throw(ArgumentError("steps must be positive"))
+    tolerance>0 && isfinite(tolerance) || throw(ArgumentError("positive finite tolerance required"))
     b=_continuation_base(f); saved=isnothing(restart) ? nothing : restore_continuation_checkpoint!(f,restart)
     parameter=isnothing(parameter) ? (isnothing(saved) ? :fuel_mass_flux : saved.parameter) : Symbol(parameter)
     isnothing(saved) || parameter===saved.parameter || throw(ArgumentError("restart parameter differs from checkpoint"))
     fb=isnothing(saved) ? (b.fuel_mass_flux,b.oxidizer_mass_flux) : saved.inlet_flux_base
-    if !isnothing(saved)
-        _continuation_set_parameter!(f,parameter,saved.parameter_value,parameter===:inlet_flux_scale ? fb : nothing)
-    end
-    direction in (-1,1) || throw(ArgumentError("direction must be -1 or 1"))
-    steps>=1 || throw(ArgumentError("steps must be positive"))
-    tolerance>0 && isfinite(tolerance) || throw(ArgumentError("positive finite tolerance required"))
-    (f.converged || !isnothing(saved)) || throw(ArgumentError("initial flame must be converged"))
+    f.converged || throw(ArgumentError("initial flame must be converged"))
     p0=isnothing(saved) ? _continuation_parameter(f,parameter,parameter===:inlet_flux_scale ? fb : nothing) : saved.parameter_value
     controlbase=parameter===:control_temperature && isnothing(saved) ?
         (f.control_points[2]-p0,f.control_points[4]-p0) : nothing
@@ -354,41 +616,75 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
     maxd=Float64(isnothing(max_ds) ? (isnothing(saved) ? 2step : saved.max_ds) : max_ds)
     isfinite(step) && 0<mind<=step<=maxd || throw(ArgumentError("require 0<min_ds<=ds<=max_ds"))
     weights=ss .* [max(.05*maximum(abs,@view(u0[k,:])),1e-7) for k in axes(u0,1)]
-    w=CounterflowWorkspace(f); r=similar(u0); counterflow_residual!(r,f,u0,w); rn0=norm(r,Inf)
-    rn0<=tolerance || throw(ArgumentError("initial/restart residual $rn0 exceeds tolerance $tolerance"))
-    if isnothing(saved)
-        tu,tp=_continuation_tangent!(f,w,u0,p0,parameter,weights,qs;analytic,fluxbase=parameter in (:inlet_flux_scale,:control_temperature) ? baseparam : nothing,direction)
-        arc=0.
-    else
-        tu,tp,arc=saved.tangent_state,saved.tangent_parameter,saved.arclength
-    end
-    f.state .= u0; _continuation_set_parameter!(f,parameter,p0,parameter in (:inlet_flux_scale,:control_temperature) ? baseparam : nothing); f.converged=true
-    pts=CounterflowContinuationPoint[]; lastsign=sign(tp)
-    push!(pts,_continuation_point(f,p0,u0,rn0,arc,false,tu,tp,step,mind,maxd,qs,ss,fb))
-    for _ in 1:steps
-        corrected=nothing
-        while corrected===nothing
-            corrected=_continuation_correct!(f,w,u0,p0,tu,tp,parameter,weights,qs,step;
-                tolerance,maxiters=max_corrector_iters,analytic,fluxbase=parameter in (:inlet_flux_scale,:control_temperature) ? baseparam : nothing)
-            if corrected===nothing
-                step*=.5
-                if step<mind
-                    _continuation_set_parameter!(f,parameter,p0,parameter in (:inlet_flux_scale,:control_temperature) ? baseparam : nothing)
-                    f.state .= u0; f.converged=true; error("pseudo-arclength corrector failed at min_ds=$mind")
+    w = CounterflowWorkspace(f)
+    work = _continuation_workspace(u0)
+    stats = _ContinuationStats(termination_reason=:error)
+    pts = CounterflowContinuationPoint[]
+    try
+        _continuation_set_parameter!(f, parameter, p0, baseparam)
+        counterflow_residual!(work.r, f, u0, w)
+        rn0 = norm(work.r, Inf)
+        rn0 <= tolerance || throw(ArgumentError("initial/restart residual $rn0 exceeds tolerance $tolerance"))
+        if isnothing(saved)
+            tu,tp=_continuation_tangent!(f,w,work,stats,u0,p0,parameter,weights,qs;analytic,fluxbase=baseparam,direction)
+            arc=0.
+        else
+            tu,tp,arc=saved.tangent_state,saved.tangent_parameter,saved.arclength
+        end
+        lastsign = sign(tp)
+        since_turn = 0
+        push!(pts,_continuation_point(f,p0,u0,rn0,arc,false,tu,tp,step,mind,maxd,qs,ss,fb))
+        reason = _continuation_stop(pts[end], min_temperature, parameter_bounds)
+        while reason === :steps && stats.accepted_steps < steps
+            corrected = _continuation_correct!(f,w,work,stats,u0,p0,tu,tp,parameter,weights,qs,step;
+                tolerance,maxiters=max_corrector_iters,analytic,fluxbase=baseparam,jacobian_age)
+            if isnothing(corrected)
+                stats.rejected_steps += 1
+                if step == mind
+                    stats.termination_reason = :min_ds
+                    error("pseudo-arclength corrector failed at min_ds=$mind")
                 end
+                step = max(mind,step/2)
+                continue
+            end
+            u1,p1,rn,nit=corrected
+            dp = p1-p0
+            turn = !iszero(dp) && !iszero(lastsign) && sign(dp) != lastsign
+            iszero(dp) || (lastsign = sign(dp))
+            du = work.trial
+            @. du = u1-u0
+            orient = dot(du, work.cu) + dp*tp/qs^2
+            orient < 0 && (du .*= -1; dp *= -1)
+            @. work.r = du/weights
+            nt = sqrt(sum(abs2, work.r) + (dp/qs)^2)
+            isfinite(nt) && nt > 0 || error("degenerate pseudo-arclength secant")
+            tu .= du ./ nt
+            tp = dp/nt
+            arc += step
+            step = clamp(step*clamp(sqrt(target_corrector_iters/nit), 0.7, 1.25), mind, maxd)
+            _continuation_set_parameter!(f,parameter,p1,baseparam)
+            f.state .= u1
+            push!(pts,_continuation_point(f,p1,u1,rn,arc,turn,tu,tp,step,mind,maxd,qs,ss,fb))
+            stats.accepted_steps += 1
+            stats.turning_points += turn
+            since_turn = turn ? 0 : since_turn+1
+            copyto!(u0,u1)
+            p0 = p1
+            reason = _continuation_stop(pts[end], min_temperature, parameter_bounds)
+            if reason === :steps && !isnothing(stop_after_turning_points) &&
+                    stats.turning_points >= stop_after_turning_points && since_turn >= steps_after_turning_point
+                reason = :turning_points
             end
         end
-        u1,p1,rn,nit=corrected; arc+=step
-        turn=sign(p1-p0)!=0 && sign(p1-p0)!=lastsign
-        du=u1.-u0; dp=p1-p0
-        orient=sum(du.*tu./reshape(weights.^2,size(u0,1),1))+dp*tp/qs^2
-        orient<0 && (du .*= -1; dp *= -1)
-        nt=sqrt(sum((du./weights).^2)+(dp/qs)^2); tu=du./nt; tp=dp/nt
-        _continuation_set_parameter!(f,parameter,p1,parameter in (:inlet_flux_scale,:control_temperature) ? baseparam : nothing); f.state .= u1; f.converged=true
-        step=min(maxd,step*(nit<=5 ? 1.25 : nit>=12 ? .7 : 1.0))
-        push!(pts,_continuation_point(f,p1,u1,rn,arc,turn,tu,tp,step,mind,maxd,qs,ss,fb))
-        u0=copy(u1); p0=p1; lastsign=sign(tp)
+        stats.termination_reason = reason
+    finally
+        _continuation_set_parameter!(f, parameter, p0, baseparam)
+        f.state .= u0
+        f.converged = true
+        lock(_CONTINUATION_STATS_LOCK) do
+            _CONTINUATION_STATS[b] = stats
+        end
     end
-    pts
+    return pts
 end
-export CounterflowContinuationPoint, TwoPointControlPoint, pseudo_arclength!, two_point_control!, save_continuation_checkpoint, restore_continuation_checkpoint!
+export continuation_stats, CounterflowContinuationPoint, TwoPointControlPoint, pseudo_arclength!, two_point_control!, save_continuation_checkpoint, restore_continuation_checkpoint!

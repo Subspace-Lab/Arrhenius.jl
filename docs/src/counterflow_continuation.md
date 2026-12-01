@@ -2,14 +2,47 @@
 
 Counterflow flames support two fixed-grid continuation drivers. For diffusion flames, `two_point_control!` follows Cantera's flame-control method by lowering the temperatures at two interior flame locations while solving for both inlet mass fluxes. It returns each control temperature, decrement, peak temperature, peak strain rate, inlet flux pair, state, and solve time. The default control spacing and temperature-decrement adaptation follow Cantera's `diffusion_flame_continuation.py` example. Pass `temperature_decrement_schedule` to replay a recorded schedule, or set `initial_time_step` to tune Arrhenius' transient startup for difficult correction steps. Grid refinement is disabled during the trace. This API is specific to `CounterflowDiffusionFlame`; pseudo-arclength remains available for diffusion and premixed counterflow flames. See `example/flames/counterflow_two_point_control.jl` for a runnable example.
 
-Counterflow flames support opt-in pseudo-arclength continuation on a fixed grid:
+## Pseudo-arclength continuation
 
-- `pseudo_arclength!(flame; parameter=:inlet_flux_scale, steps=40, ds=0.05, parameter_scale=nothing, state_scale=1.0)` scales both inlet mass fluxes while preserving their ratio. `:fuel_mass_flux`, `:oxidizer_mass_flux`, `:pressure`, and (for an enabled diffusion flame) `:control_temperature` are also supported. The control-temperature parameter shifts both fixed-grid two-point temperatures together, so arclength can continue on the Cantera control family. For an enabled diffusion control family, `:control_temperature` shifts both control temperatures together; `direction=1` or `-1` selects the initial tangent orientation at a shared state.
-- The corrector retains the banded flame Jacobian and solves the scalar parameter/arclength border with a Schur complement. A residual infinity norm is returned at every point; a `turning_point` flag is set when the parameter tangent changes sign.
-- The initial flame must be converged. Continuation keeps the grid fixed; repeat on successively refined grids to estimate grid sensitivity. The solver adapts the arc step from corrector iteration count and halves it after a failed correction. `parameter_scale` defaults to the magnitude of the initial parameter (at least 1), and `state_scale` defaults to 1; set them to adjust the relative arc-length metric for parameter and flame-state motion.
-- The API covers diffusion, opposed premixed, and twin premixed counterflow flames. It does not support catalytic impinging jets.
+`pseudo_arclength!` follows a converged diffusion, opposed premixed, or twin premixed flame on its current grid. Each point stores its state, residual infinity norm, peak temperature, maximum strain rate, and an oriented tangent. The initial tangent comes from the linearized flame equations. Subsequent steps use the secant between accepted points.
 
-Use save_continuation_checkpoint(path, flame, point; parameter) to save the grid, state, parameter, physical tangent, arclength, next step, and metric scales. Resume with pseudo_arclength!(flame; restart=path, steps=...); the loader verifies mechanism, flame kind, species order, and boundary conditions. The H2/O2 example is in `example/flames/counterflow_pseudo_arclength.jl`. The upstream Cantera example uses two-point temperature control to march a stable/unstable branch, adjusting its two control temperatures and recording maximum temperature and strain rate. Cantera's selected control points are tied to grid crossings and its example allows grid refinement during continuation; those choices differ from this fixed-grid pseudo-arclength API.
+```julia
+curve = pseudo_arclength!(flame; parameter=:inlet_flux_scale, direction=1,
+    steps=140, ds=0.05, min_ds=0.002, max_ds=0.1,
+    stop_after_turning_points=1, steps_after_turning_point=2)
+stats = continuation_stats(flame)
+```
+
+Choose `:inlet_flux_scale` to scale both inlet mass fluxes by the same factor. Other supported parameters are `:fuel_mass_flux`, `:oxidizer_mass_flux`, and `:pressure`. For a diffusion flame with two-point control enabled, `:control_temperature` shifts the two selected temperatures together. The initial direction is `1` or `-1`. The physical family and strain-rate diagnostic depend on this choice of parameter. Comparing extinction points requires matching the inlet conditions, grid, and strain definition.
+
+### Predictor and corrector
+
+For an arc step `ds` the Euler predictor advances both the state and the parameter along the tangent. Newton correction starts at that prediction and enforces the flame residual together with the hyperplane through the predictor perpendicular to the scaled tangent. The parameter scale defaults to the larger of the initial parameter magnitude and one. The default `state_scale=1` multiplies the component weights. A nonfinite prediction, nonpositive predicted temperature or nonpositive parameter rejects the step before residual evaluation.
+
+The first correction that needs a Newton update builds and factors the banded flame Jacobian. With `jacobian_age=5` a factorization serves up to five updates within one arc attempt. Every update recomputes the residual and finite-difference parameter derivative. A failed backtracking search using reused factors retries the same iterate with fresh factors. If a reused update leaves more than half the previous combined residual norm, the next update also rebuilds. Set `jacobian_age=0` for a fresh Jacobian at every Newton update. This age applies only to the continuation corrector. Cantera's steady Newton age limit is 20 and it also refreshes after damping fails on an old Jacobian. [Cantera steady-state settings](https://github.com/Cantera/cantera/blob/25c1ab1c397e2991c77560b1ad5154919a12c733/include/cantera/numerics/SteadyStateSystem.h#L439) and [damping recovery](https://github.com/Cantera/cantera/blob/25c1ab1c397e2991c77560b1ad5154919a12c733/src/oneD/MultiNewton.cpp#L271-L278).
+
+The usual bordered solve uses two band backsolves and a scalar Schur complement. Near a simple fold, cancellation can spoil that elimination even when the bordered matrix is well conditioned. The fallback uses Chan's deflated block elimination. It estimates one left and one right singular vector, solves along the complementary directions, and restores the missing direction and parameter correction through a pivoted two-by-two system. For an exact zero pivot it uses a shifted band factor for the inverse solves and the original Jacobian for products and residuals. It applies one refinement step if the bordered residual relative to the right-hand side exceeds `1e-11`. [Chan (1984)](https://doi.org/10.1137/0905009).
+
+### Step size, termination, and statistics
+
+After acceptance the step multiplier is `sqrt(target_corrector_iters / iterations)`, limited to `[0.7, 1.25]`. The default target is five. The next step stays within `[min_ds, max_ds]`. A failed attempt halves the step down to `min_ds`. Failure at that minimum raises an error with the flame at its last accepted state. The bounded step adaptation and limit-point stop follow the engineering uses of arc-length control. [ANSYS ARCLEN](https://ansyshelp.ansys.com/public/Views/Secured/corp/v252/en/ans_cmd/Hlp_C_ARCLEN.html) and [ARCTRM](https://ansyshelp.ansys.com/public/Views/Secured/corp/v252/en/ans_cmd/Hlp_C_ARCTRM.html).
+
+| Option | Stopping condition |
+|---|---|
+| `steps` | Maximum number of accepted advances. The returned curve also contains the initial point. |
+| `stop_after_turning_points=nothing` | A positive limit counts changes in the sign of accepted parameter increments. `steps_after_turning_point=0` stops at the detected point. A positive value adds that many accepted steps after the most recent turn. |
+| `min_temperature=nothing` | The maximum temperature on the grid falls strictly below this value in kelvin. |
+| `parameter_bounds=nothing` | The parameter falls outside the inclusive interval `(pmin, pmax)`, with `pmin < pmax`. |
+
+Temperature and parameter checks also apply to the initial point. A stop returns the point that triggered it. A flagged turning point is a sampled sign change, so its location depends on arc step size. The two physical thresholds take precedence when a turning-point limit coincides with a threshold crossing.
+
+`continuation_stats(flame)` returns a named tuple for the most recent trace, including attempts that ended at the minimum step. `steps` counts attempts and equals `accepted_steps + rejected_steps`. `corrector_iters` counts corrector iterations including the final convergence check. `jacobian_evals` counts flame Jacobian builds, `linear_solves` counts band backsolves including tangent initialization and deflation, and `deflated_solves` counts calls to the bordered fallback. `turning_points` counts sign changes during this call. The normal termination reasons are `:steps`, `:turning_points`, `:min_temperature`, and `:parameter_bounds`. A failed minimum step records `:min_ds`. Other errors raised during tracing record `:error`. Before the first trace, counters are zero and the reason is `:not_run`.
+
+### Checkpoint and restart
+
+Use `save_continuation_checkpoint(path, flame, point; parameter)` to save the grid, state, parameter, physical tangent, arclength, next step, and metric scales. Resume with `pseudo_arclength!(flame; restart=path, steps=...)`. The v1 loader verifies mechanism, flame kind, species order, and boundary conditions. Checkpoints support pressure and inlet-flux continuation with two-point control disabled. Pass any desired stopping options again on restart. See `example/flames/counterflow_pseudo_arclength.jl`.
+
+The restored point is exact. The v1 format stores a scalar state scale and reconstructs component weights from the restart state. Later accepted points can differ from an uninterrupted run, particularly with large arc steps or when resuming across solver versions.
 
 ## Literature
 
@@ -21,10 +54,30 @@ Allgower, E. L. and Georg, K. (2003). *Introduction to Numerical Continuation Me
 
 Quadarella, E., Guo, J., Cuoci, A., and Im, H. G. (2022). “Flame-controlling continuation method for extinction of counterflow sooting flames with detailed chemistry.” *AIAA SciTech 2022 Forum*. https://doi.org/10.2514/6.2022-2252. The authors cross-check against OpenSMOKE++.
 
-BibTeX records for these sources are in `tasks/contin/continuation_refs.bib`. Keller's pseudo-arclength attribution was not independently verified and is not used as a source claim.
+Keller, H. B. (1977). “Numerical solution of bifurcation and nonlinear eigenvalue problems.” In *Applications of Bifurcation Theory*, pp. 359–384. Keller describes the origin of the term pseudo-arclength continuation in his [SIAM interview](https://archive-dsweb.siam.org/The-Magazine/All-Issues/interview-with-herbert-b-keller.html).
+
+Grcar's TWOPNT report describes Jacobian reuse in boundary-value solves. Crisfield discusses modified Newton iteration and step control for structural limit points. [TWOPNT report](https://www.cvd.louisville.edu/Course/Chemical%20Vapour%20Deposition/Manuals/chemkin/twopnt.pdf) and [Crisfield (1981)](https://doi.org/10.1016/0045-7949(81)90108-5).
+
 ## BibTeX
 
 ```bibtex
+@article{Chan_1984,
+  author={Chan, Tony F.},
+  title={Deflation Techniques and Block-Elimination Algorithms for Solving Bordered Singular Systems},
+  journal={SIAM Journal on Scientific and Statistical Computing}, year={1984},
+  volume={5}, number={1}, pages={121--134}, doi={10.1137/0905009}
+}
+@techreport{Grcar_1992,
+  author={Grcar, Joseph F.}, title={The TWOPNT Program for Boundary Value Problems},
+  institution={Sandia National Laboratories}, number={SAND91-8230},
+  year={1992}, note={Version 3.10 of March 1992}
+}
+@article{Crisfield_1981,
+  author={Crisfield, M. A.},
+  title={A Fast Incremental/Iterative Solution Procedure That Handles Snap-Through},
+  journal={Computers \& Structures}, year={1981}, volume={13}, number={1--3},
+  pages={55--62}, doi={10.1016/0045-7949(81)90108-5}
+}
 @article{Nishioka_1996,
   title={A flame-controlling continuation method for generating S-curve responses with detailed chemistry},
   author={Nishioka, M. and Law, C. K. and Takeno, T.},
