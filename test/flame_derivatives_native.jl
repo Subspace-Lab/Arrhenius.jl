@@ -445,6 +445,18 @@ end
     end
 end
 
+# Select the unsupported-chemistry fallback for this residual only.
+struct FlameFallbackResidual <: AbstractMatrix{Float64}
+    data::Matrix{Float64}
+    calls::Base.RefValue{Int}
+end
+Base.size(r::FlameFallbackResidual) = size(r.data)
+Base.getindex(r::FlameFallbackResidual,i::Int,j::Int) = r.data[i,j]
+function Arrhenius._flame_auto_species_jacobian!(band,f,u,w,r::FlameFallbackResidual;kwargs...)
+    r.calls[] += 1
+    return false
+end
+
 @testset "auto analytic burner interior species Jacobian" begin
     mechanism=joinpath(@__DIR__,"..","mechanism","h2o2.yaml")
     gas=CreateSolution(mechanism)
@@ -468,6 +480,10 @@ end
         legacy=copy(Arrhenius._flame_jacobian(f,f.state,w,r;analytic=true,local_property_updates=false))
         legacy_nodes=stats.property_nodes-node_start-optimized_nodes
         auto_jacobian=copy(Arrhenius._flame_jacobian(f,f.state,w,r;analytic=true,cantera_omission=true))
+        @test auto_jacobian == Arrhenius._flame_jacobian(f,f.state,w,r;
+            analytic=true,cantera_omission=true,burner_boundary_omission=true)
+        native_auto=copy(Arrhenius._flame_jacobian(f,f.state,w,r;
+            analytic=true,cantera_omission=true,burner_boundary_omission=false))
         @test analytic==legacy
         @test optimized_nodes==length(grid)+4n
         @test legacy_nodes>optimized_nodes
@@ -486,11 +502,16 @@ end
         end
         @info "burner analytic species Jacobian versus ForwardDiff" prescribed_temperature worst worst_entry
         @test worst < 2e-4
-        # :auto mirrors Cantera's zero endpoint blocks; :analytic retains the
-        # residual derivative, and finite differences remain unchanged.
+        # Compatible auto omits endpoint blocks. Native auto retains them,
+        # including when unsupported chemistry triggers a second, full FD pass.
         col=B+2; inlet_row=2
         residual=flame_residual!(similar(f.state),f,f.state,w)
-        finite_difference=Arrhenius._flame_jacobian(f,f.state,w,residual;analytic=false)
+        finite_difference=copy(Arrhenius._flame_jacobian(f,f.state,w,residual;analytic=false))
+        forced=FlameFallbackResidual(residual,Ref(0))
+        fallback=Arrhenius._flame_jacobian(f,f.state,w,forced;
+            analytic=true,cantera_omission=true,burner_boundary_omission=false)
+        @test forced.calls[] == 1
+        @test fallback == finite_difference
         @test auto_jacobian[2kl+1+inlet_row-col,col] == 0.0
         @test analytic[2kl+1+inlet_row-col,col] ≈ finite_difference[2kl+1+inlet_row-col,col] rtol=2e-4
         @test finite_difference[2kl+1+inlet_row-col,col] ≈ automatic[inlet_row,col] rtol=2e-4
@@ -502,6 +523,10 @@ end
             for rowcomponent in 1:B
                 inlet_boundary_row=rowcomponent
                 outlet_boundary_row=(length(grid)-1)*B+rowcomponent
+                inlet=CartesianIndex(2kl+1+inlet_boundary_row-inlet_col,inlet_col)
+                outlet=CartesianIndex(2kl+1+outlet_boundary_row-outlet_col,outlet_col)
+                @test native_auto[inlet] ≈ finite_difference[inlet] rtol=2e-4 atol=1e-8
+                @test native_auto[outlet] ≈ finite_difference[outlet] rtol=2e-4 atol=1e-8
                 @test auto_jacobian[2kl+1+inlet_boundary_row-inlet_col,inlet_col] == 0.0
                 @test auto_jacobian[2kl+1+outlet_boundary_row-outlet_col,outlet_col] == 0.0
                 @test analytic[2kl+1+inlet_boundary_row-inlet_col,inlet_col] ≈
@@ -612,7 +637,7 @@ end
     burner=BurnerFlame(gas;X="H2:1.1,O2:1,AR:5",mdot=.07,
         grid=collect(range(0.,.03;length=5)),discretization=:finite_difference)
     set_temperature_profile!(burner,[0.,.25,1.],[300.,1600.,300.])
-    solve!(burner;refine_grid=false)
+    solve!(burner;refine_grid=false,jacobian_mode=:finite_difference)
     stats=solver_stats(burner)
     @info "fixed_t_h2o2_counts" jacobians=stats.jacobians newton_iterations=stats.newton_iterations
     @test stats.jacobians == 6
@@ -629,4 +654,21 @@ end
     @test norm(flame_residual!(similar(burner.state),burner),Inf) < 1e-8
     @test maximum(abs.(sum(mass_fractions(burner);dims=1) .- 1)) < 1e-10
     @test minimum(mass_fractions(burner)) > -1e-12
+end
+
+@testset "native default retains burner endpoint derivatives during refinement" begin
+    gas=CreateSolution(joinpath(@__DIR__,"..","mechanism","h2o2.yaml"))
+    # The moderate-flow case is the 68-point boundary-omission reproducer.
+    cases=((0.06,0.06,0.12,102,79),(0.3,0.1,0.2,68,52))
+    @testset "mdot=$mdot" for (mdot,slope,curve,points,jacobians) in cases
+        make_burner()=BurnerFlame(gas;X="H2:1.1,O2:1,AR:5",mdot,width=0.03,
+            discretization=:finite_difference)
+        burner=solve!(make_burner();slope,curve)
+        analytic=solve!(make_burner();slope,curve,jacobian_mode=:analytic)
+        @test burner.converged && analytic.converged
+        @test length(burner.grid) == points
+        @test solver_stats(burner).jacobians == jacobians
+        @test burner.grid == analytic.grid
+        @test maximum(temperature(burner)) ≈ maximum(temperature(analytic))
+    end
 end

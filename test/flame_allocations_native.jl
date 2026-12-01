@@ -26,10 +26,11 @@ end
     @test (@allocated Arrhenius.flame_residual!(residual,flame,flame.state,workspace)) == 0
     Arrhenius._flame_jacobian(flame,flame.state,workspace,residual;analytic=false)
     @test (@allocated Arrhenius._flame_jacobian(flame,flame.state,workspace,residual;analytic=false)) == 0
-    for cantera_omission in (false,true)
-        Arrhenius._flame_jacobian(flame,flame.state,workspace,residual;analytic=true,cantera_omission)
+    for (cantera_omission,burner_boundary_omission) in ((false,false),(true,true),(true,false))
+        Arrhenius._flame_jacobian(flame,flame.state,workspace,residual;
+            analytic=true,cantera_omission,burner_boundary_omission)
         @test (@allocated Arrhenius._flame_jacobian(flame,flame.state,workspace,residual;
-            analytic=true,cantera_omission)) == 0
+            analytic=true,cantera_omission,burner_boundary_omission)) == 0
     end
 end
 
@@ -50,6 +51,12 @@ end
         @test (@allocated Arrhenius.flame_residual!(residual,flame,flame.state,workspace)) == 0
         Arrhenius._flame_jacobian(flame,flame.state,workspace,residual;analytic=false)
         @test (@allocated Arrhenius._flame_jacobian(flame,flame.state,workspace,residual;analytic=false)) == 0
+        for (cantera_omission,burner_boundary_omission) in ((false,false),(true,true),(true,false))
+            Arrhenius._flame_jacobian(flame,flame.state,workspace,residual;
+                analytic=true,cantera_omission,burner_boundary_omission)
+            @test (@allocated Arrhenius._flame_jacobian(flame,flame.state,workspace,residual;
+                analytic=true,cantera_omission,burner_boundary_omission)) == 0
+        end
     end
 end
 

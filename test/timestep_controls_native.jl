@@ -5,10 +5,11 @@ using Arrhenius,Test
     gas=CreateSolution(mechanism)
     X="H2:1.1,O2:1,AR:5"
     defaults=(;time_step_growth_factor=1.5,time_step_growth_strategy=:fixed_growth,
-        time_step_callback=nothing,time_step_regrid=3,jacobian_mode=:finite_difference)
+        time_step_callback=nothing,time_step_regrid=3,jacobian_mode=:auto)
     reference=solve!(FreeFlame(gas;X))
     explicit=solve!(FreeFlame(gas;X);defaults...)
-    @test explicit.grid==reference.grid && explicit.state==reference.state
+    @test reinterpret(UInt64,explicit.grid)==reinterpret(UInt64,reference.grid)
+    @test reinterpret(UInt64,explicit.state)==reinterpret(UInt64,reference.state)
     speed=flame_speed(reference)
     for strategy in Arrhenius._timestep_growth_strategies
         steps=Float64[]
@@ -18,7 +19,7 @@ using Arrhenius,Test
         @test !isempty(steps) && all(>(0),steps)
     end
     fd=solve!(FreeFlame(gas;X);jacobian_mode=:finite_difference)
-    @test fd.converged && fd.grid==reference.grid && fd.state==reference.state
+    @test fd.converged && isapprox(flame_speed(fd),speed;rtol=1e-6)
     analytic=solve!(FreeFlame(gas;X);jacobian_mode=:analytic)
     @test analytic.converged && isapprox(flame_speed(analytic),speed;rtol=1e-6)
     compatible=solve!(FreeFlame(gas;X);jacobian_mode=:finite_difference,cantera_compatible=true)
@@ -37,8 +38,7 @@ using Arrhenius,Test
 
     kwargs=(fuel="H2:1,AR:1",oxidizer="O2:.2,AR:.8",mdot_fuel=.24,mdot_oxidizer=.72)
     counterflow=solve!(CounterflowDiffusionFlame(gas;kwargs...);slope=.2,curve=.3)
-    counterflow_defaults=merge(defaults,(;jacobian_mode=:auto))
-    explicit=solve!(CounterflowDiffusionFlame(gas;kwargs...);slope=.2,curve=.3,counterflow_defaults...)
+    explicit=solve!(CounterflowDiffusionFlame(gas;kwargs...);slope=.2,curve=.3,defaults...)
     @test explicit.grid==counterflow.grid && explicit.state==counterflow.state
     compatible_cf=solve!(CounterflowDiffusionFlame(gas;kwargs...);slope=.2,curve=.3,cantera_compatible=true)
     @test compatible_cf.converged && compatible_cf.grid==counterflow.grid && all(isfinite,compatible_cf.state)
