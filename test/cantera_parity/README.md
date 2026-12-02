@@ -50,6 +50,25 @@ Run the single case from the repository root:
 julia --project=. test/cantera_parity/flux_gradient_mass.jl
 ```
 
+## Free flame transport and Soret switching
+
+`soret_multi_mix.jl` ports [`TestFreeFlame.test_set_soret_multi_mix`](https://github.com/Cantera/cantera/blob/726522be4e2a13454d8415b7ef799d621f665cf3/test/python/test_onedim.py#L745-L757) from Cantera 4.0.0a2. It uses the same frozen 10-species mechanism at 300 K and 101325 Pa with equal inlet mole amounts of H₂ and O₂ and a 0.05 m domain. It checks all six configuration changes and the resulting model and Soret flag at each step. The test runs in `Pkg.test()` without solving the flame or requiring a Cantera runtime.
+
+The [multicomponent sidecar](../data/cantera_flux_gradient_mass/h2o2.yaml.multicomponent.npz) was exported using [`mechanism/export_multicomponent.py`](../../mechanism/export_multicomponent.py) and Cantera at the same commit.
+
+```sh
+julia --project=. test/cantera_parity/soret_multi_mix.jl
+```
+
+### One-dimensional coverage
+
+This table records the two transport cases audited for the initial test port.
+
+| Cantera test | Status | Native test or gap |
+| --- | --- | --- |
+| [`TestFreeFlame.test_set_soret_multi_mix`](https://github.com/Cantera/cantera/blob/726522be4e2a13454d8415b7ef799d621f665cf3/test/python/test_onedim.py#L745-L757) | Covered natively | [`soret_multi_mix.jl`](soret_multi_mix.jl), `Cantera FreeFlame transport and Soret switching` |
+| [`TestOnedim.test_switch_transport`](https://github.com/Cantera/cantera/blob/726522be4e2a13454d8415b7ef799d621f665cf3/test/python/test_onedim.py#L164-L185) | Missing | Unity Lewis transport and shared gas and flame transport settings |
+
 ## Free flame at a 180 K inlet
 
 `freeflame_low_temperature.jl` ports [`TestFreeFlame.test_mixture_averaged_case9`](https://github.com/Cantera/cantera/blob/726522be4e2a13454d8415b7ef799d621f665cf3/test/python/test_onedim.py#L620-L622) from Cantera 4.0.0a2. It runs in `Pkg.test()` using the same frozen [mechanism and transport data](../data/cantera_flux_gradient_mass/). On the fixed nine-point grid, it checks convergence and compares mass flux at every point with the inlet mass flux for each native and recorded reference solution. The 180, 200, and 300 K inlets exercise Newton temperature lower bounds of 175, 195, and 200 K, respectively.
