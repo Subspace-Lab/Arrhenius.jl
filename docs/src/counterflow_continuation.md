@@ -1,6 +1,75 @@
 # Counterflow flame continuation
 
-Counterflow flames support two fixed-grid continuation drivers. For diffusion flames, `two_point_control!` follows Cantera's flame-control method by lowering the temperatures at two interior flame locations while solving for both inlet mass fluxes. It returns each control temperature, decrement, peak temperature, peak strain rate, inlet flux pair, state, and solve time. The default control spacing and temperature-decrement adaptation follow Cantera's `diffusion_flame_continuation.py` example. Pass `temperature_decrement_schedule` to replay a recorded schedule, or set `initial_time_step` to tune Arrhenius' transient startup for difficult correction steps. Grid refinement is disabled during the trace. This API is specific to `CounterflowDiffusionFlame`; pseudo-arclength remains available for diffusion and premixed counterflow flames. See `example/flames/counterflow_two_point_control.jl` for a runnable example.
+Temperature control follows a burning flame through a turn in inlet flux by solving for the flux at a prescribed interior temperature. Start with a converged diffusion, opposed premixed, or twin premixed flame. The temperature-control drivers use a fixed grid by default. Pass `refine_grid=true` to adapt the mesh after each solve. The solver retains the control coordinates during refinement.
+
+## One-point control
+
+Equation (14.23) imposes `T[jc] = Tctrl` at the selected node. On each side the pressure curvature is constant. Its discrete equations connect neighboring nodes toward the control point, giving one curvature value across the grid. The solved inlet mass flux also enters the species-flux boundary condition. [Chemkin Theory Manual §14.6.1](https://ansyshelp.ansys.com/public/Views/Secured/corp/v252/en/chemkin_th/pgfId-1186983.html)
+
+| Mode | Prescribed condition | Default control side |
+|---|---|---|
+| `:fixed_fuel` | Fuel flux stays fixed and oxidizer flux responds | Oxidizer |
+| `:fixed_oxidizer` | Oxidizer flux stays fixed and fuel flux responds | Fuel |
+| `:equal_velocity` | Equal inlet speed magnitudes | Fuel |
+| `:equal_momentum` | Equal inlet momentum fluxes | Fuel |
+| `:fixed_ratio` | Oxidizer mass flux divided by fuel mass flux equals `ratio` | Fuel |
+
+For the coupled modes, the auxiliary oxidizer mass flux is constant along the grid. Equation (14.24) relates it to the fuel mass flux by a factor of ``\rho_o/\rho_f``, ``\sqrt{\rho_o/\rho_f}``, or the supplied ratio, respectively. Densities use the specified inlet compositions, temperatures and pressure. Omitting `ratio` in `:fixed_ratio` captures the inlet flux ratio at the start of the trace. Diffusion and opposed premixed flames default to `:equal_momentum`. A twin flame uses `:fixed_oxidizer` with zero mass flux at its symmetry plane.
+
+```julia
+curve = one_point_control!(flame; mode=:fixed_fuel, side=:oxidizer, max_steps=30)
+last_point = last(curve)
+rates = extinction_strain_rates(flame)
+disable_one_point_control!(flame)
+```
+
+To impose a single constraint, call `set_one_point_control!(flame; temperature, mode, side, decrement)`, then `solve!(flame; refine_grid=false)`. The setter picks the nearest interior node at the selected crossing and subtracts the signed decrement from that node's temperature. The driver selects a crossing for each attempt. Its schedule accepts positive step magnitudes in kelvin. `direction=-1` lowers the local temperature and `direction=1` raises it. Each accepted point records the actual imposed temperature, signed decrement, control coordinate and index, grid, state, both inlet fluxes, strain rates and solve time. Adaptive retries restore the last accepted state and grid. On reaching the retry limit the driver returns the accepted portion of the curve. With a supplied `temperature_decrement_schedule`, a failed solve raises an error.
+
+With the fuel flux fixed on the upper diffusion-flame branch, lowering a fuel-side control temperature reduces global strain. Lowering an oxidizer-side control temperature increases it. This sign rule concerns the local control temperature and the global strain, so use `side=:oxidizer` to increase strain with a positive decrement. [Chemkin Theory Manual §14.6.1](https://ansyshelp.ansys.com/public/Views/Secured/corp/v252/en/chemkin_th/pgfId-1186983.html)
+
+## Two-point control and middle-branch handoff
+
+For a diffusion flame, `two_point_control!` lowers the temperatures at two interior nodes on opposite sides of the peak while solving for both inlet fluxes. Equation (14.25) replaces the inlet ratio constraint with the second temperature constraint. The default spacing and temperature-step adaptation follow Cantera's diffusion-flame continuation example. Use `temperature_decrement_schedule` to replay a recorded schedule. The returned points include both constrained temperatures, their coordinates and indices, peak temperature and strain, inlet fluxes, grid, state and solve time. [Chemkin Theory Manual §14.6.2](https://ansyshelp.ansys.com/public/Views/Secured/corp/v252/en/chemkin_th/pgfId-1188883.html)
+
+Once the two-point trace has reached a converged middle-branch solution, keep the inlet ratio at that state and raise the local temperature to trace toward the fold.
+
+```julia
+disable_two_point_control!(flame)
+back = one_point_control!(flame; mode=:fixed_ratio, direction=1, max_steps=18,
+    initial_control_spacing=.998, unstable_control_spacing=.999,
+    initial_temperature_decrement=8., max_temperature_decrement=12.)
+```
+
+The handoff uses the solved fluxes and physical profile. In the methane diffusion example the crossing close to the temperature peak lets an increase in the imposed temperature raise the peak temperature across the fold. A converged flame with two-point control still enabled can also be passed directly to the one-point driver. Use the disable functions before switching constraints manually. Version 1 checkpoints support uncontrolled flux or pressure continuation. Disable one-point control before using `pseudo_arclength!`.
+
+## Extinction strain rates
+
+`extinction_strain_rates(flame)` returns the four diagnostics shown in CHEMKIN Tutorials Manual §2.3.10 and the maximum absolute axial velocity gradient over the full mesh, `max_axial_strain_rate`. All rates are in s⁻¹. [CHEMKIN Figures 2-55 to 2-57](https://personal.ems.psu.edu/~radovic/ChemKin_Tutorial.pdf#page=92)
+
+| CHEMKIN rate | Julia field | Definition for opposed premixed jets |
+|---|---|---|
+| KGlobal | `global_strain_rate` | Sum of inlet speed magnitudes divided by nozzle separation. |
+| KExt | `characteristic_strain_rate` | Largest absolute forward velocity difference per unit distance upstream of the preheat velocity minimum, before thermal expansion. An unresolved minimum gives `NaN`. |
+| KFuel | `fuel_max_strain_rate` | Maximum absolute nodal velocity gradient from the fuel inlet through the temperature peak. |
+| KOxid | `oxidizer_max_strain_rate` | Maximum absolute nodal velocity gradient from the temperature peak through the opposing inlet. |
+
+The nodal gradient uses a centered secant at interior nodes and one-sided differences at the boundaries. The temperature peak separates the two search regions in Julia. The tutorial defines the sides by the stagnation plane and plots first-order differences. The two divisions can select different nodes when the downstream gradient peak lies between the temperature maximum and the stagnation plane. For symmetric twins both side maxima use the reactant half, the global rate uses twice the inlet speed divided by the stored inlet-to-symmetry distance, and KExt follows `twin_flame_diagnostics`. Diffusion flames return `nothing` for KExt. [CHEMKIN Tutorials Manual, pp. 91–93](https://personal.ems.psu.edu/~radovic/ChemKin_Tutorial.pdf#page=91)
+
+## Methane/air reproduction
+
+Run `julia --project=. example/flames/chemkin_flame_extinction.jl all` for all three cases (the default), or select `premixed_n2`, `twin`, or `diffusion`. All use mixture-averaged transport and GRI-Mech 3.0 at one atmosphere.
+
+`premixed_n2` reproduces the inlet conditions for the extinction curve in Theory Manual Figure 14.3. Stoichiometric methane/air enters the left nozzle at 0.80 m/s and pure nitrogen enters the right nozzle at equal momentum flux. Both streams are at 296 K and the nozzles are 1.4 cm apart. Fuel-side one-point control (`mode=:equal_momentum, side=:fuel`) traces the burning solution through the fold. The tutorial's 17-species methane mechanism reaches KExt ≈ 550 s⁻¹, KGlobal = 289.42 s⁻¹ and a peak temperature near 1780 K. The example prints all four rates along the 53-species GRI-Mech branch. [Tutorial §2.3.10](https://personal.ems.psu.edu/~radovic/ChemKin_Tutorial.pdf#page=85) [Theory Manual Figure 14.3](https://ansyshelp.ansys.com/public/Views/Secured/corp/v252/en/chemkin_th/pgfId-i88430.html)
+
+After increasing the fuel inlet speed to 2.1 m/s on the stable branch, the GRI-Mech example reached its largest fuel flux and KExt at one-point step 8. On this 407-node mesh, Tmax was 1827.67 K and KGlobal, KExt, KFuel and KOxid were 310.48, 588.65, 2748.10 and 1513.82 s⁻¹. The KExt interval starts at 0.544 cm, before the velocity minimum at 0.571 cm. The fuel and nitrogen gradient peaks occur at 0.603 and 0.700 cm. At step 35, Tmax had fallen to 1674.96 K and KExt to 391.37 s⁻¹.
+
+The independent `twin` example has a stoichiometric feed at 296 K and a 10 mm inlet-to-symmetry distance. Starting from 10 kg m⁻² s⁻¹, it reached its largest inlet mass flux at step 13 of 45, with a peak temperature of 1809.97 K. The `diffusion` example uses separate methane and air inlets at 300 K, 20 mm apart.
+
+On a shared 149-node diffusion-flame mesh, the two-point maximum axial strain was 1389.7060 s⁻¹ at 1792.8350 K in Arrhenius and 1389.6814 s⁻¹ at 1792.8332 K in Cantera 4.0.0a2 (`726522be4`). With adaptive refinement in both codes (ratio 4, slope 0.20, curve 0.30, prune 0), the sampled maxima were 1534.3070 and 1534.3607 s⁻¹, both on 173 nodes. The relative strain differences were 0.00177% on the fixed mesh and 0.00350% with matched refinement. A finer Cantera run (slope 0.10, curve 0.20) reached 1567.19 s⁻¹ on 257 nodes.
+
+The fixed-ratio handoff from the 28th accepted two-point state on the shared mesh started at 1685.15 K and 269.79 s⁻¹ global strain. Raising the near-peak control temperature led to a global-strain maximum of 320.23 s⁻¹ at 1779.94 K. The next point had a higher peak temperature of 1791.80 K and lower global strain of 319.23 s⁻¹, placing the return trace on the upper branch.
+
+A separate 239-node equal-momentum trace started on the burning branch at a fuel flux of 2.3 kg m⁻² s⁻¹. With the control point close to the temperature peak (spacings 0.99998 and 0.99999, initial decrement 5 K, maximum 8 K), global strain reached 323.31 s⁻¹ at step 6 and fell to 163.48 s⁻¹ at step 32 as the flame cooled. Fixed fuel follows a different branch. At the same fuel flux an oxidizer-side trace reached 333.56 s⁻¹ on a 139-node mesh before its retry limit, leaving the fixed-fuel turning point unresolved.
 
 ## Pseudo-arclength continuation
 

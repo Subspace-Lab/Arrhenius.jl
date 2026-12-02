@@ -57,6 +57,21 @@ end
 Base.propertynames(f::AbstractPremixedCounterflow,private::Bool=false) =
     (propertynames(getfield(f,:flow),private)...,:flow,:configuration)
 
+_has_one_point_control(f::AbstractPremixedCounterflow)=_has_one_point_control(f.flow)
+
+function set_two_point_control!(f::Union{CounterflowPremixedFlame,CounterflowTwinPremixedFlame};kwargs...)
+    _has_one_point_control(f) && throw(ArgumentError("disable one-point control before enabling two-point control"))
+    throw(ArgumentError("two-point control requires a counterflow diffusion flame"))
+end
+
+function set_one_point_control!(f::AbstractPremixedCounterflow;temperature,side=nothing,
+        mode=nothing,decrement=0.0,ratio=nothing)
+    f isa Union{CounterflowPremixedFlame,CounterflowTwinPremixedFlame} ||
+        throw(ArgumentError("one-point control requires opposed jets or a twin flame"))
+    return _set_one_point_control!(f;temperature,side,mode,decrement,ratio)
+end
+disable_one_point_control!(f::AbstractPremixedCounterflow)=_disable_one_point_control!(f)
+
 function _premixed_counterflow_storage(gas;reactants,mdot_reactants,mdot_products,
         T_reactants,P,width,grid,boundary,products=nothing,T_products=nothing,
         initial_products=:equilibrium)
@@ -118,7 +133,7 @@ function _premixed_counterflow_storage(gas;reactants,mdot_reactants,mdot_product
     state[end,1]=mdot_reactants; state[end,end]=-mdot_products
     return CounterflowDiffusionFlame(gas,z,Float64(P),Float64(T_reactants),Tright,
         Y,Yright,Float64(mdot_reactants),Float64(mdot_products),state,1,argmax(Y),false,
-        :mixture_averaged,false,nothing,:mole,Float64[],false,(0.,0.),nothing)
+        :mixture_averaged,false,nothing,:mole,Float64[],false,(0.,0.),nothing,nothing)
 end
 
 """
@@ -254,6 +269,7 @@ _counterflow_growth_residual!(r,f::ImpingingJet,x,w;previous=nothing,dt=Inf) =
     throw(ArgumentError("residual-ratio growth is not supported for ImpingingJet until its Surf1D wall residual is reconstructed"))
 
 function _counterflow_growth_residual!(r,f::CounterflowTwinPremixedFlame,x,w;previous=nothing,dt=Inf)
+    _has_control(f) && return counterflow_residual!(r,f,x,w;previous,dt,update_excess=false)
     _counterflow_growth_residual!(r,f.flow,x,w;previous,dt,update_excess=false)
     # Symm1D::eval replaces the storage-inlet Dirichlet rows at the symmetry
     # plane with zero-gradient rows, except the current excess-species closure.
@@ -318,6 +334,7 @@ function _refine_axisymmetric!(f;ratio,slope,curve,prune,grid_min,max_points,int
     spacing=diff(z)
     threshold=sqrt(eps(Float64))
     for k in 1:B
+        _has_one_point_control(f) && !_flame_refine_active(f.flow,k) && continue
         values=k==B ? velocity(f) : k==1 ? temperature(f) :
             k==B-2 ? spread_rate(f) : k==B-1 ? pressure_curvature(f) : @view(u[k,:])
         lo,hi=extrema(values)
@@ -362,6 +379,7 @@ function _refine_axisymmetric!(f;ratio,slope,curve,prune,grid_min,max_points,int
         j>2 && z[j+1]-z[j-1]>ratio*spacing[j-2] && (keep[j]=1)
         j<N-1 && z[j+1]-z[j-1]>ratio*spacing[j+1] && (keep[j]=1)
     end
+    _has_one_point_control(f) && _flame_refine_protect!(keep,f.flow)
     for j in 3:N-1
         keep[j]==-1 && keep[j-1]==-1 && (keep[j]=1)
     end
@@ -412,6 +430,10 @@ function solve!(f::AbstractPremixedCounterflow;refine_grid=true,ratio=3.,slope=.
     interpolate_velocity=refinement_interpolation===:velocity
     time_step_growth_strategy===:residual_ratio &&
         throw(ArgumentError("residual-ratio growth is unsupported for $(typeof(f)) until Cantera boundary-residual parity is validated"))
+    if _has_one_point_control(f)
+        _validate_one_point_grid(f)
+        auto=false
+    end
     newton_options=Arrhenius._newton_policy(newton_options,cantera_compatible)
     reset!(_counterflow_stats(f))  # per-flame counters report this solve only
     _counterflow_stats(f).last_solve_options=(;jacobian_mode,newton_options,
@@ -429,7 +451,7 @@ function solve!(f::AbstractPremixedCounterflow;refine_grid=true,ratio=3.,slope=.
     timestep=Ref(Float64(initial_time_step))
     initial_N=length(f.grid)
     attempts=auto&&refine_grid ? unique(vcat(initial_N,[N for N in (12,24,48) if N>initial_N])) : [initial_N]
-    require_burning=!(f isa ImpingingJet && f.configuration.initial_products==:inlet)
+    require_burning=!_has_one_point_control(f) && !(f isa ImpingingJet && f.configuration.initial_products==:inlet)
     acceptable()=!require_burning || !extinct(f)
     success=false
     regrids=0
@@ -462,6 +484,7 @@ function solve!(f::AbstractPremixedCounterflow;refine_grid=true,ratio=3.,slope=.
     success && acceptable() || error("native premixed counterflow solver failed")
     for pass in 1:40
         if !refine_grid || !_refine_axisymmetric!(f;ratio,slope,curve,prune,grid_min,max_points,interpolate_velocity)
+            _has_one_point_control(f) && _store_one_point_fluxes!(f)
             f.converged=true
             return f
         end
