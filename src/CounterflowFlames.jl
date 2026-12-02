@@ -26,7 +26,17 @@ mutable struct CounterflowDiffusionFlame{G<:Solution}
     boundary_emissivities::Tuple{Float64,Float64}
     # (left_z, left_T, right_z, right_T) when two-point control is enabled.
     control_points::Union{Nothing,NTuple{4,Float64}}
+    one_point_control::Union{Nothing,NamedTuple{(:z,:T,:mode,:ratio),Tuple{Float64,Float64,Symbol,Float64}}}
 end
+
+_has_two_point_control(f) = !isnothing(f.control_points)
+# Solver adapters with the original inlet-flux layout have no one-point state.
+_has_one_point_control(f) = false
+_has_one_point_control(f::CounterflowDiffusionFlame) = !isnothing(f.one_point_control)
+_has_control(f) = _has_two_point_control(f) || _has_one_point_control(f)
+const _coupled_flux_modes = (:equal_velocity,:equal_momentum,:fixed_ratio)
+_has_aux_flux_row(f) = _has_two_point_control(f) ||
+    (_has_one_point_control(f) && f.one_point_control.mode in _coupled_flux_modes)
 
 # Scales only condition the algebraic system; physical values are returned below.
 const _counterflow_Vscale = 100.0
@@ -40,10 +50,11 @@ _flame_refine_threshold(f::CounterflowDiffusionFlame,k) =
     k == 1 ? sqrt(eps(Float64))/1000 :
     k == size(f.state,1)-2 ? sqrt(eps(Float64))/_counterflow_Vscale : sqrt(eps(Float64))
 _flame_refine_active(f::CounterflowDiffusionFlame,k) =
-    k != size(f.state,1)-1 && (isnothing(f.control_points) || k != f.gas.n_species+2)
+    k != size(f.state,1)-1 && (!_has_aux_flux_row(f) || k != f.gas.n_species+2)
 function _flame_refine_protect!(keep,f::CounterflowDiffusionFlame)
-    isnothing(f.control_points) && return nothing
-    for z in (f.control_points[1],f.control_points[3])
+    _has_control(f) || return nothing
+    coordinates=_has_one_point_control(f) ? (f.one_point_control.z,) : (f.control_points[1],f.control_points[3])
+    for z in coordinates
         j=findfirst(==(z),f.grid)
         isnothing(j) && throw(ArgumentError("control coordinate must remain on the grid"))
         keep[j]=1
@@ -127,7 +138,7 @@ function CounterflowDiffusionFlame(gas::Solution; fuel,oxidizer,mdot_fuel,mdot_o
     state[end,end]=-uo*P/(R*T_oxidizer*sum(state[2:n+1,end]./gas.MW))
     flame=CounterflowDiffusionFlame(gas,z,Float64(P),Float64(T_fuel),Float64(T_oxidizer),
         yf,yo,Float64(mdot_fuel),Float64(mdot_oxidizer),state,1,argmax(yst),false,
-        :mixture_averaged,false,nothing,:mole,Float64[],false,(0.,0.),nothing)
+        :mixture_averaged,false,nothing,:mole,Float64[],false,(0.,0.),nothing,nothing)
     return set_radiation!(flame,radiation;boundary_emissivities)
 end
 
@@ -150,11 +161,11 @@ function set_radiation!(f::CounterflowDiffusionFlame,enabled::Bool=true;
 end
 
 # Nearest grid point to the first (fromleft=true) or last crossing of target.
-function _counterflow_crossing(T,z,target,fromleft)
+function _counterflow_crossing(T,z,target,fromleft;exact=false)
     N=length(z)
     for j in (fromleft ? (1:N-1) : (N-1:-1:1))
         a=T[j]-target; b=T[j+1]-target
-        if a*b<0  # Cantera Sim1D: strict sign change only (exact grid hits are not crossings)
+        if a*b<0 || (exact && (a==0 || b==0))
             return fromleft ? (abs(a)<abs(b) ? j : j+1) : (abs(b)<abs(a) ? j+1 : j)
         end
     end
@@ -172,6 +183,7 @@ the spread-rate row on first enable; the inlet mass fluxes become unknowns.
 `temperature` must lie in 200–6000 K and exceed both inlet temperatures.
 """
 function set_two_point_control!(f::CounterflowDiffusionFlame;temperature,decrement=0.)
+    _has_one_point_control(f) && throw(ArgumentError("disable one-point control before enabling two-point control"))
     isempty(f.fixed_temperature) || throw(ArgumentError("two-point control conflicts with fixed_temperature"))
     isfinite(temperature) && 200<=temperature<=6000 ||
         throw(ArgumentError("control temperature must lie in 200–6000 K"))
@@ -213,6 +225,120 @@ function disable_two_point_control!(f::CounterflowDiffusionFlame)
     f.control_points=nothing
     f.converged=false
     return f
+end
+
+"""
+    set_one_point_control!(f; temperature, side=nothing, mode=nothing, decrement=0.0, ratio=nothing)
+
+Fix the temperature at the interior grid point nearest the first crossing
+from the selected inlet. The target is the grid temperature minus the signed
+`decrement` [K]. A positive decrement lowers the target.
+
+`:fixed_fuel` and `:fixed_oxidizer` hold the named inlet flux fixed.
+`:equal_velocity`, `:equal_momentum` (default), and `:fixed_ratio` couple the
+two inlet fluxes. For `:fixed_ratio`, `ratio` is oxidizer flux divided by fuel
+flux and defaults to their current ratio. The default side is `:oxidizer` for
+`:fixed_fuel` and `:fuel` otherwise. Twin flames use `:fixed_oxidizer` to
+preserve the zero mass flux at the symmetry plane.
+"""
+function set_one_point_control!(f::CounterflowDiffusionFlame;temperature,side=nothing,
+        mode=nothing,decrement=0.0,ratio=nothing)
+    return _set_one_point_control!(f;temperature,side,mode,decrement,ratio)
+end
+
+function _set_one_point_control!(f;temperature,side,mode,decrement,ratio)
+    _has_two_point_control(f) && throw(ArgumentError("disable two-point control before enabling one-point control"))
+    isempty(f.fixed_temperature) || throw(ArgumentError("one-point control conflicts with fixed_temperature"))
+    twin=f isa CounterflowTwinPremixedFlame
+    isnothing(mode) && (mode=twin ? :fixed_oxidizer : :equal_momentum)
+    mode in (:fixed_fuel,:fixed_oxidizer,_coupled_flux_modes...) ||
+        throw(ArgumentError("unknown one-point control mode $mode"))
+    twin && mode!==:fixed_oxidizer && throw(ArgumentError("twin flames require :fixed_oxidizer control"))
+    isnothing(side) && (side=mode===:fixed_fuel ? :oxidizer : :fuel)
+    side in (:fuel,:oxidizer) || throw(ArgumentError("side must be :fuel or :oxidizer"))
+    twin && side!==:fuel && throw(ArgumentError("twin premixed flames require side = :fuel"))
+    inlet_T=side===:fuel || twin ? f.fuel_temperature : f.oxidizer_temperature
+    temperature isa Real && max(200.,inlet_T)<temperature<6000 ||
+        throw(ArgumentError("crossing temperature must exceed the selected inlet temperature and lie within (200, 6000) K"))
+    decrement isa Real && isfinite(decrement) || throw(ArgumentError("finite temperature decrement required"))
+    T=1000 .* @view(f.state[1,:])
+    jc=_counterflow_crossing(T,f.grid,temperature,side===:fuel;exact=true)
+    !isnothing(jc) && 1<jc<length(f.grid) || throw(ArgumentError("an interior control crossing is required"))
+    target_T=Float64(T[jc]-decrement)
+    max(200.,inlet_T)<target_T<6000 ||
+        throw(ArgumentError("target must exceed the selected inlet temperature and lie within (200, 6000) K"))
+
+    isnothing(ratio) || mode===:fixed_ratio || throw(ArgumentError("ratio is only used with :fixed_ratio"))
+    flux_ratio=if mode===:fixed_ratio
+        r=isnothing(ratio) ? f.oxidizer_mass_flux/f.fuel_mass_flux : ratio
+        r isa Real && isfinite(Float64(r)) && Float64(r)>0 || throw(ArgumentError("positive finite flux ratio required"))
+        Float64(r)
+    elseif mode in (:equal_velocity,:equal_momentum)
+        rho_f=_flame_density(f,f.fuel_temperature,f.fuel_Y).density
+        rho_o=_flame_density(f,f.oxidizer_temperature,f.oxidizer_Y).density
+        mode===:equal_velocity ? rho_o/rho_f : sqrt(rho_o/rho_f)
+    else
+        0.0
+    end
+    n=f.gas.n_species
+    coupled=mode in _coupled_flux_modes
+    if coupled && !_has_aux_flux_row(f)
+        f.state=vcat(f.state[1:n+1,:],fill(f.oxidizer_mass_flux,1,length(f.grid)),f.state[n+2:end,:])
+    elseif !coupled && _has_aux_flux_row(f)
+        f.state=f.state[[1:n+1;n+3:n+5],:]
+    end
+    f.one_point_control=(z=f.grid[jc],T=target_T,mode=mode,ratio=flux_ratio)
+    f.converged=false
+    return f
+end
+
+function _store_one_point_fluxes!(f)
+    mode=f.one_point_control.mode
+    mode===:fixed_fuel || (f.fuel_mass_flux=f.state[end,1])
+    if f isa CounterflowTwinPremixedFlame
+        f.oxidizer_mass_flux=0.0
+    elseif _has_aux_flux_row(f)
+        f.oxidizer_mass_flux=f.state[f.gas.n_species+2,end]
+    elseif mode!==:fixed_oxidizer
+        f.oxidizer_mass_flux=-f.state[end,end]
+    end
+end
+
+"Restore the inlet-flux boundary conditions using the current one-point solution."
+disable_one_point_control!(f::CounterflowDiffusionFlame)=_disable_one_point_control!(f)
+function _disable_one_point_control!(f)
+    _has_one_point_control(f) || return f
+    # An unsolved guess can have endpoint fluxes different from its inlets.
+    f.converged && _store_one_point_fluxes!(f)
+    if _has_aux_flux_row(f)
+        n=f.gas.n_species
+        f.state=f.state[[1:n+1;n+3:n+5],:]
+    end
+    f.one_point_control=nothing
+    f.converged=false
+    return f
+end
+
+function _validate_one_point_grid(f)
+    isempty(f.fixed_temperature) || throw(ArgumentError("one-point control conflicts with fixed_temperature"))
+    jc=findfirst(==(f.one_point_control.z),f.grid)
+    !isnothing(jc) && 1<jc<length(f.grid) || throw(ArgumentError("one-point control coordinate must remain on the interior grid"))
+    return jc
+end
+
+# A small absolute boundary residual need not give the requested inlet ratio
+# when the inlet fluxes themselves are small.
+function _one_point_coupling_converged(f,u)
+    ctrl=f.one_point_control
+    ctrl.mode in _coupled_flux_modes || return true
+    actual=u[f.gas.n_species+2,end]/u[end,1]
+    isfinite(actual) && actual>0 || return false
+    if ctrl.mode===:fixed_ratio
+        return abs(actual-ctrl.ratio)<1e-12
+    elseif ctrl.mode===:equal_velocity
+        return abs(actual-ctrl.ratio)<1e-12*max(actual,ctrl.ratio)
+    end
+    return abs((actual/ctrl.ratio)^2-1)<1e-12
 end
 
 @inline function _counterflow_planck_polynomial(T,coefficients)
@@ -408,14 +534,24 @@ function counterflow_residual!(residual,f::CounterflowDiffusionFlame,u=f.state,
     end
     z,MW=f.grid,f.gas.MW
     ctrl=f.control_points
-    iq=isnothing(ctrl) ? 0 : n+2
+    one=f.one_point_control
+    iq=_has_aux_flux_row(f) ? n+2 : 0
     iv,il,im=size(u,1)-2,size(u,1)-1,size(u,1)
     jl=jr=0
+    left_T=0.
     if !isnothing(ctrl)
         jl=findfirst(==(ctrl[1]),z); jr=findfirst(==(ctrl[3]),z)
         (isnothing(jl) || isnothing(jr)) &&
             error("two-point control coordinates are not on the current grid")
+        left_T=ctrl[2]
+    elseif !isnothing(one)
+        jl=_validate_one_point_grid(f)
+        left_T=one.T
     end
+    fixed_fuel=!isnothing(one) && one.mode===:fixed_fuel
+    fuel_flux=jl==0 || fixed_fuel ? f.fuel_mass_flux : u[im,1]
+    oxidizer_flux=iq!=0 ? u[iq,N] : fixed_fuel ? -u[im,N] : f.oxidizer_mass_flux
+    kmax=iq!=0 ? n+1 : n+2
     if update_transport && !shared_viscosity
         for j in 1:N-1
             Tmid=500*(u[1,j]+u[1,j+1])
@@ -428,18 +564,22 @@ function counterflow_residual!(residual,f::CounterflowDiffusionFlame,u=f.state,
         end
     end
     @inbounds for j in 1:N
-        if j<N
+        if fixed_fuel
+            # The fixed inlet is on the left; assign every continuity interval
+            # to its right node, including the final oxidizer interval.
+            residual[im,j]=j==1 ? u[im,1]-f.fuel_mass_flux :
+                u[im,j]-u[im,j-1]+(z[j]-z[j-1])*
+                _counterflow_Vscale*(p.rho[j]*u[iv,j]+p.rho[j-1]*u[iv,j-1])
+        elseif j<N
             residual[im,j]=u[im,j+1]-u[im,j]+(z[j+1]-z[j])*
                 _counterflow_Vscale*(p.rho[j+1]*u[iv,j+1]+p.rho[j]*u[iv,j])
         else
-            residual[im,j]=u[im,j]+(isnothing(ctrl) ? f.oxidizer_mass_flux : u[iq,j])
+            residual[im,j]=u[im,j]+oxidizer_flux
         end
-        if isnothing(ctrl)
+        if jl==0
             residual[il,j]=j==1 ? u[im,j]-f.fuel_mass_flux : u[il,j]-u[il,j-1]
-        elseif j==1
-            residual[il,j]=u[il,2]-u[il,1]
         elseif j==jl
-            residual[il,j]=u[1,j]-ctrl[2]/1000
+            residual[il,j]=u[1,j]-left_T/1000
         elseif j<jl
             residual[il,j]=u[il,j+1]-u[il,j]
         else
@@ -453,12 +593,12 @@ function counterflow_residual!(residual,f::CounterflowDiffusionFlame,u=f.state,
             else
                 residual[iq,j]=u[iq,j]-u[iq,j-1]
             end
+        elseif iq!=0
+            residual[iq,j]=j==1 ? u[iq,1]-one.ratio*u[im,1] : u[iq,j]-u[iq,j-1]
         end
         if j==1 || j==N
             residual[iv,j]=u[iv,j]
             residual[1,j]=u[1,j]-(j==1 ? f.fuel_temperature : f.oxidizer_temperature)/1000
-            fuel_flux=isnothing(ctrl) ? f.fuel_mass_flux : u[im,1]
-            oxidizer_flux=isnothing(ctrl) ? f.oxidizer_mass_flux : u[iq,N]
             for k in 1:n
                 residual[k+1,j]=j==1 ? fuel_flux*f.fuel_Y[k]-u[im,j]*u[k+1,j]-p.flux[k,1] :
                     p.flux[k,N-1]+u[im,j]*u[k+1,j]+oxidizer_flux*f.oxidizer_Y[k]
@@ -487,9 +627,9 @@ function counterflow_residual!(residual,f::CounterflowDiffusionFlame,u=f.state,
             residual[1,j]=_flame_timescale/(1000*p.rho[j]*cpmean)*
                 (conduction-chemical-enthalpyflux-u[im,j]*cpmean*dT-w.radiative_heat_loss[j])
             if previous !== nothing
-                # Under two-point control the radial momentum and auxiliary
-                # mass-flux equations are algebraic; T and species retain time terms.
-                for k in 1:(isnothing(ctrl) ? n+2 : n+1)
+                # Layouts with an auxiliary flux keep both flux and radial
+                # momentum algebraic. Other layouts evolve radial momentum.
+                for k in 1:kmax
                     residual[k,j]-=_flame_timescale/dt*(u[k,j]-previous[k,j])
                 end
             end
@@ -601,7 +741,7 @@ function _counterflow_constraints_converged(f,r,tol,w)
     abs(r[excess_left+1,1])<=min(tol,1e-9) || return false
     abs(r[excess_right+1,N])<=min(tol,1e-9) || return false
     maximum(abs,@view(r[:,1]))<=tol && maximum(abs,@view(r[:,N]))<=tol || return false
-    isnothing(f.control_points) || maximum(abs,@view(r[f.gas.n_species+2,:]))<=tol
+    !_has_aux_flux_row(f) || maximum(abs,@view(r[n+2,:]))<=tol
 end
 
 # Retune a cached raw band Jacobian for a new pseudo-time step without a fresh
@@ -611,7 +751,7 @@ end
 function _counterflow_transient_update!(J,f,dt_old,dt_new,skip_dependent=false)
     dt_old==dt_new && return J
     B,N=size(f.state); n=f.gas.n_species
-    kmax=isnothing(f.control_points) ? n+2 : n+1
+    kmax=_has_aux_flux_row(f) ? n+1 : n+2
     k0=isempty(f.fixed_temperature) ? 1 : 2
     delta=_flame_timescale*(1/dt_old-1/dt_new)
     diag=4B-1
@@ -652,11 +792,12 @@ end
         return _cantera_flame_temperature_bounds(f)
     elseif k<=n+1
         return _cantera_flame_species_bounds()
-    elseif k==n+2
+    elseif k==size(u,1)-2
         return (-1e20/_counterflow_Vscale,1e20/_counterflow_Vscale)
-    elseif k==n+3
+    elseif k==size(u,1)-1
         return (-1e20/_counterflow_Lscale,1e20/_counterflow_Lscale)
     end
+    # Both the auxiliary oxidizer flux and the axial flux store mass/area/time.
     inv_molecular_weight=0.0
     @inbounds for m in 1:n
         inv_molecular_weight+=u[m+1,j]/f.gas.MW[m]
@@ -679,21 +820,27 @@ function _counterflow_newton!(f,w;previous=nothing,dt=Inf,maxiters=0,tolerance=1
     jacobian_reevaluations = newton_options.jacobian_reevaluations::Int
     u=f.state; r=similar(u); trial=similar(u); rt=similar(u)
     n=f.gas.n_species; bandwidth=2*size(u,1)-1
-    correction_enabled=!isnothing(f.control_points)
-    # Two-point-control solves certify convergence on a fresh Jacobian.
+    correction_enabled=_has_control(f)
+    one_point_steady=previous===nothing && _has_one_point_control(f)
+    effective_maxiters=one_point_steady && maxiters<=0 ? 100 : maxiters
+    one_point_polish=0
+    best_one_point_res=Inf
+    scaled_convergence=correction_enabled && !one_point_steady
+    has_aux=_has_aux_flux_row(f)
+    # Temperature-controlled solves certify convergence on a fresh Jacobian.
     correction_enabled && (w.jac_age=21)
     # Pseudo-time steps end on Cantera's weighted-correction criterion.
     step_converged=previous!==nothing
     weights=_flame_correction_weights(f,u,previous!==nothing,newton_options)
     correction=Vector{Float64}(undef,length(u))
     trial_correction=Vector{Float64}(undef,length(u))
-    residual_scales=correction_enabled ? Vector{Float64}(undef,length(u)) : Float64[]
+    residual_scales=scaled_convergence ? Vector{Float64}(undef,length(u)) : Float64[]
     residual_valid = false
     weighted_converged=false
     reevals=0
     _counterflow_stats(f).newton_calls+=1; COUNTERFLOW_STATS.newton_calls+=1
     iteration = 0
-    while _counterflow_newton_continues(maxiters, iteration)
+    while _counterflow_newton_continues(effective_maxiters, iteration)
         iteration += 1
         iterations[]=iteration
         _counterflow_stats(f).newton_iterations+=1; COUNTERFLOW_STATS.newton_iterations+=1
@@ -702,7 +849,8 @@ function _counterflow_newton!(f,w;previous=nothing,dt=Inf,maxiters=0,tolerance=1
         end
         residual_valid = false
         residualnorm=norm(r,Inf)
-        residualnorm<tolerance && !weighted_steady && return true
+        residualnorm<tolerance && !weighted_steady &&
+            (!one_point_steady || _one_point_coupling_converged(f,u)) && return true
         # Cantera reuses one Jacobian across a grid's Newton solves: re-evaluate
         # only when the cache is missing or older than 20 steps, and merely
         # refactorize when dt changes (MultiNewton.cpp:223-255,
@@ -717,7 +865,7 @@ function _counterflow_newton!(f,w;previous=nothing,dt=Inf,maxiters=0,tolerance=1
                 w.jac_evals+=1
                 _counterflow_stats(f).jacobians+=1; COUNTERFLOW_STATS.jacobians+=1
                 copyto!(w.jacobian,w.band)
-                correction_enabled && _counterflow_residual_scales!(residual_scales,J,u,bandwidth)
+                scaled_convergence && _counterflow_residual_scales!(residual_scales,J,u,bandwidth)
                 _,w.pivots=LinearAlgebra.LAPACK.gbtrf!(bandwidth,bandwidth,length(u),J)
                 w.jac_age=0; w.jac_dt=dt; w.jac_valid=true
                 refreshed=true
@@ -752,9 +900,8 @@ function _counterflow_newton!(f,w;previous=nothing,dt=Inf,maxiters=0,tolerance=1
                 high=1e20/_counterflow_Lscale
             end
             if correction_enabled
-                k==n+2 && (low=0.)
+                !use_cantera_step_bounds && has_aux && k==n+2 && (low=0.)
                 k==size(u,1)-2 && (low=-1e-5/_counterflow_Vscale)
-                use_cantera_step_bounds && k==n+2 && (low=-1e-5/_counterflow_Vscale)
             end
             within_bounds &= low<=u[k,j]<=high
             alpha=min(alpha,_counterflow_bound_fraction(u[k,j],step[k,j],low,high))
@@ -766,7 +913,10 @@ function _counterflow_newton!(f,w;previous=nothing,dt=Inf,maxiters=0,tolerance=1
         step_merit=_flame_policy_correction_norm(step,weights,f,newton_options)
         # A fresh small correction and componentwise backward error can certify
         # a root when the absolute residual is limited by state resolution.
-        if !weighted_steady && correction_enabled && refreshed && within_bounds && step_merit<1 &&
+        # A one-point steady root also has to satisfy the original inlet-flux
+        # residual at the solved flows; scaled backward error alone can accept
+        # the state several Newton corrections before that absolute tolerance.
+        if !weighted_steady && scaled_convergence && refreshed && within_bounds && step_merit<1 &&
                 _counterflow_constraints_converged(f,r,tolerance,w) &&
                 all(i->abs(r[i])<=tolerance*residual_scales[i],eachindex(r))
             return true
@@ -811,7 +961,7 @@ function _counterflow_newton!(f,w;previous=nothing,dt=Inf,maxiters=0,tolerance=1
                 contrib=[(abs(step[i])/weights[(i-1)%size(u,1)+1],i) for i in eachindex(step)]
                 sort!(contrib,rev=true)
                 println("    stall: step_merit=",step_merit," top weighted step components:")
-                B=size(u,1); names=vcat(["T"],f.gas.species_names,["V","L","M"])
+                B=size(u,1); names=vcat(["T"],f.gas.species_names,has_aux ? ["q","V","L","M"] : ["V","L","M"])
                 for (ci,i) in contrib[1:min(6,length(contrib))]
                     k=(i-1)%B+1; j=(i-1)÷B+1
                     println("      ",names[k]," at node ",j,": |step|=",abs(step[i]),
@@ -841,8 +991,22 @@ function _counterflow_newton!(f,w;previous=nothing,dt=Inf,maxiters=0,tolerance=1
         # identical state.
         copyto!(r, rt)
         residual_valid = true
+        if one_point_steady && refreshed && trial_merit<1
+            # Count stalled fresh-Jacobian corrections. A small correction can
+            # still reduce the residual substantially on a hot, coarse grid.
+            polished_res=norm(r,Inf)
+            polished_res<tolerance && _one_point_coupling_converged(f,u) && return true
+            if polished_res<best_one_point_res && !isapprox(polished_res,best_one_point_res)
+                best_one_point_res=polished_res
+                one_point_polish=0
+            else
+                one_point_polish+=1
+                one_point_polish>=8 && return false
+            end
+        end
         if weighted_steady
-            _cantera_damped_step_converged(accepted,trial_merit) && return true
+            _cantera_damped_step_converged(accepted,trial_merit) &&
+                (!one_point_steady || (norm(r,Inf)<tolerance && _one_point_coupling_converged(f,u))) && return true
         end
         correction_enabled && trial_merit<1 && (w.jac_age=21)
     end
@@ -882,8 +1046,8 @@ _counterflow_growth_residual!(r,f,x,w;previous=nothing,dt=Inf) =
 
 function _counterflow_growth_residual!(r,f::CounterflowDiffusionFlame,x,w;previous=nothing,dt=Inf,update_excess=true)
     counterflow_residual!(r,f,x,w;previous,dt,update_excess)
-    # Two-point control has different auxiliary/boundary equations.
-    isnothing(f.control_points) || return r
+    # Controlled flames have different auxiliary/boundary equations.
+    _has_control(f) && return r
     n,N=f.gas.n_species,length(f.grid)
     iv,il,im=n+2,n+3,n+4
     p=w.properties; z=f.grid
@@ -1018,8 +1182,8 @@ recover failed or extinguished coarse-grid solves using the native prescribed
 initial temperature profile, then progressively finer initial grids. Failure to
 find a burning solution raises an error and leaves `converged=false`.
 With `auto=false`, a converged extinguished state is returned for extinction
-continuation. Two-point control always retains the current branch and disables
-automatic reinitialization; call `set_two_point_control!` to choose new targets.
+continuation. One-point and two-point control retain the current branch and
+disable automatic reinitialization.
 Time-step controls (`time_step_growth_factor`, `time_step_growth_strategy`,
 `time_step_callback`, `time_step_regrid`, `jacobian_mode`) are as for premixed flames.
 
@@ -1044,6 +1208,10 @@ function solve!(f::CounterflowDiffusionFlame;refine_grid=true,ratio=4.,slope=.2,
     isfinite(initial_time_step) && initial_time_step>0 || throw(ArgumentError("positive finite initial time step required"))
     cantera_compatible && (jacobian_mode = :auto)
     _check_timestep_controls(time_step_growth_factor,time_step_growth_strategy,time_step_regrid,jacobian_mode)
+    if _has_one_point_control(f)
+        _validate_one_point_grid(f)
+        auto=false
+    end
     newton_options = _newton_policy(newton_options,cantera_compatible)
     reset!(_counterflow_stats(f))  # per-flame counters report this solve only
     _counterflow_stats(f).last_solve_options=(;jacobian_mode,newton_options,
@@ -1113,6 +1281,8 @@ function solve!(f::CounterflowDiffusionFlame;refine_grid=true,ratio=4.,slope=.2,
             if !isnothing(f.control_points)
                 f.fuel_mass_flux=f.state[end,1]
                 f.oxidizer_mass_flux=-f.state[end,end]
+            elseif _has_one_point_control(f)
+                _store_one_point_fluxes!(f)
             end
             f.converged=true
             return f
@@ -1138,3 +1308,4 @@ export CounterflowDiffusionFlame, CounterflowWorkspace, CounterflowStats, COUNTE
 export set_radiation!, radiation_source, radiative_heat_loss
 
 export set_two_point_control!, disable_two_point_control!
+export set_one_point_control!, disable_one_point_control!

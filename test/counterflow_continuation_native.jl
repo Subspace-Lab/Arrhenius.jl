@@ -1,4 +1,4 @@
-using Test, Arrhenius, NPZ
+using Test, Arrhenius, NPZ, LinearAlgebra
 
 @testset "counterflow pseudo-arclength continuation" begin
     mechanism=joinpath(dirname(pathof(Arrhenius)),"..","mechanism","h2o2.yaml")
@@ -139,12 +139,33 @@ end
         f.state[gas.n_species+3,:] .= vec(Float64.(ref["initial_Lambda"])) ./ Arrhenius._counterflow_Lscale
         f.state[end,:] .= rho .* vec(Float64.(ref["initial_velocity_m_s"]))
         f.converged=true
+        adaptive_seed=deepcopy(f)
         points=two_point_control!(f;max_steps=1,
             temperature_decrement_schedule=vec(Float64.(ref["curve_temperature_decrement_K"][1:1])))
         @test length(points)==1
         @test length(f.grid)==length(z) && f.grid==z
         @test points[1].max_temperature≈Float64(ref["Tmax_curve_K"][1]) rtol=1e-3
         @test points[1].max_strain_rate≈Float64(ref["strain_rate_curve_per_s"][1]) rtol=1e-3
+        direct=deepcopy(f)
+        # On this hot, coarse snapshot the unchanged chemistry equations can
+        # exceed 1e-8 in absolute residual despite a certified steady state.
+        disable_two_point_control!(f)
+        handoff_residual = norm(counterflow_residual!(similar(f.state), f), Inf)
+        resumed = one_point_control!(f; mode=:fixed_fuel, direction=1,
+            temperature_decrement_schedule=[.1])
+        @test length(resumed) == 1 && f.converged
+        @test resumed[1].temperature_decrement == -.1
+        handoff=only(one_point_control!(direct;mode=:fixed_fuel,direction=1,
+            temperature_decrement_schedule=[.1]))
+        @test isnothing(direct.control_points) && direct.converged
+        @test handoff.state == only(resumed).state && direct.one_point_control == f.one_point_control
+        println("TWO_POINT_SEED_RESIDUAL ", handoff_residual)
+        adaptive = only(two_point_control!(adaptive_seed; refine_grid=true,
+            temperature_decrement_schedule=[ref["curve_temperature_decrement_K"][1]]))
+        @test length(adaptive_seed.grid) > length(z)
+        @test adaptive_seed.grid[adaptive.left_control_index] == adaptive.control_points[1]
+        @test adaptive_seed.grid[adaptive.right_control_index] == adaptive.control_points[3]
+        @test adaptive.state == adaptive_seed.state
     end
 end
 
@@ -300,8 +321,6 @@ end
     end
 end
 
-using LinearAlgebra
-
 @testset "Continuation general-band matvec and Chan DBE" begin
     function pack_band(A, kl, ku)
         n = size(A, 2)
@@ -366,5 +385,360 @@ using LinearAlgebra
         @test stats.deflated_solves == (sigma <= 1e-10)
         @test norm(M * [buffers.rhs; auto_dp] - [f; g], Inf) < (sigma <= 1e-10 ? 1e-12 : 1e-8)
         println("CHAN_DBE ", (; sigma, shifted, residual, naive_residual, solves=work.solves[]))
+    end
+end
+
+
+@testset "Chemkin one-point counterflow control" begin
+    mechanism = joinpath(@__DIR__, "..", "mechanism", "h2o2.yaml")
+    gas = CreateSolution(mechanism)
+    grid = collect(range(0., .018; length=24))
+    flame = CounterflowDiffusionFlame(gas; fuel="H2:1", oxidizer="O2:1",
+        T_oxidizer=500., mdot_fuel=.5, mdot_oxidizer=3., width=.018, grid)
+    solve!(flame; refine_grid=false)
+    modes = (:fixed_fuel, :fixed_oxidizer, :equal_velocity, :equal_momentum, :fixed_ratio)
+    target = 1500.
+    n = gas.n_species
+
+    @testset "control layout, round trip and bounds" begin
+        for mode in (:uncontrolled, :two_point, modes...)
+            f = deepcopy(flame)
+            if mode === :two_point
+                set_two_point_control!(f; temperature=target)
+                @test_throws ArgumentError set_one_point_control!(f; temperature=target)
+            elseif mode !== :uncontrolled
+                set_one_point_control!(f; temperature=target, mode)
+                @test_throws ArgumentError set_two_point_control!(f; temperature=target)
+                @test !f.converged
+                if mode === :fixed_ratio
+                    @test f.one_point_control.ratio == flame.oxidizer_mass_flux/flame.fuel_mass_flux
+                end
+            end
+            auxiliary = mode in (:two_point, :equal_velocity, :equal_momentum, :fixed_ratio)
+            B, N = size(f.state)
+            @test B == n + 4 + auxiliary
+            @test N == length(grid)
+            for j in (1, div(N, 2), N)
+                bounds(k) = Arrhenius._cantera_counterflow_state_bounds(f, f.state, j, k)
+                rho = f.pressure / (Arrhenius.R * temperature(f)[j] *
+                    sum(f.state[k+1,j] / gas.MW[k] for k in 1:n))
+                @test bounds(1) == Arrhenius._cantera_flame_temperature_bounds(f)
+                @test bounds(n+1) == (-1e-7, 1e5)
+                @test bounds(B-2) == (-1e20, 1e20) ./ Arrhenius._counterflow_Vscale
+                @test bounds(B-1) == (-1e20, 1e20) ./ Arrhenius._counterflow_Lscale
+                @test collect(bounds(B)) ≈ [-1e20, 1e20] .* rho
+                if auxiliary
+                    @test collect(bounds(n+2)) ≈ [-1e20, 1e20] .* rho
+                end
+            end
+            if mode in modes
+                if mode in (:equal_momentum, :equal_velocity, :fixed_ratio)
+                    u = copy(f.state)
+                    for actual in (-f.one_point_control.ratio, 0., NaN, Inf)
+                        u[n+2,end] = actual*u[end,1]
+                        @test !Arrhenius._one_point_coupling_converged(f,u)
+                    end
+                end
+                # The same interior rows must acquire a pseudo-time diagonal in
+                # the residual and in the cached band Jacobian.
+                j = div(N,2)
+                previous = copy(f.state)
+                previous[:,j] .+= .01
+                dt = 2e-5
+                steady = counterflow_residual!(similar(f.state), f)
+                transient = counterflow_residual!(similar(f.state), f; previous, dt)
+                J = zeros(6B-2, B*N)
+                Arrhenius._counterflow_transient_update!(J, f, Inf, dt)
+                for k in (1, n+1, n+2, B-2, B-1, B)
+                    differential = k <= (auxiliary ? n+1 : n+2)
+                    shift = differential ? -Arrhenius._flame_timescale / dt : 0.
+                    @test J[4B-1,(j-1)*B+k] ≈ shift rtol=2eps()
+                    @test transient[k,j] - steady[k,j] ≈ shift*(f.state[k,j]-previous[k,j]) atol=1e-11
+                end
+                disable_one_point_control!(f)
+                @test isnothing(f.one_point_control) && !f.converged
+                @test reinterpret(UInt64, vec(f.state)) == reinterpret(UInt64, vec(flame.state))
+                @test f.fuel_mass_flux == flame.fuel_mass_flux
+                @test f.oxidizer_mass_flux == flame.oxidizer_mass_flux
+            end
+        end
+    end
+
+    @testset "control validation and continuation checkpoints" begin
+        f = deepcopy(flame)
+        for kwargs in ((;mode=:invalid), (;side=:invalid), (;decrement=7000.),
+                       (;decrement=-7000.), (;mode=:fixed_ratio,ratio=0.))
+            @test_throws ArgumentError set_one_point_control!(f; temperature=target, kwargs...)
+        end
+        @test isnothing(f.one_point_control) && f.converged
+        displaced = deepcopy(f)
+        set_one_point_control!(displaced; temperature=target)
+        index = only(findall(==(displaced.one_point_control.z), displaced.grid))
+        displaced.grid[index] = (displaced.grid[index] + displaced.grid[index+1])/2
+        @test_throws ArgumentError solve!(displaced; refine_grid=false)
+        invalid_seed = deepcopy(f)
+        invalid_seed.state[end,1] += .1
+        invalid_seed.converged = false
+        @test_throws ArgumentError one_point_control!(invalid_seed; max_steps=1)
+        twin = CounterflowTwinPremixedFlame(gas; reactants="H2:2,O2:1,AR:7", mdot=.12)
+        side_error = ArgumentError("twin premixed flames require side = :fuel")
+        @test_throws side_error set_one_point_control!(twin;temperature=target,side=:oxidizer)
+        @test_throws side_error one_point_control!(twin;side=:oxidizer)
+        for mode in modes
+            mode === :fixed_oxidizer && continue
+            @test_throws ArgumentError set_one_point_control!(twin; temperature=target, mode)
+        end
+        jet = ImpingingJet(gas; reactants="H2:2,O2:1,AR:7", mdot=.12)
+        @test_throws ArgumentError set_one_point_control!(jet; temperature=target)
+        # An inert one-site wall is sufficient to exercise the catalytic boundary.
+        species = ["PT"; gas.species_names]
+        stoich = zeros(n+1, 0)
+        elements = zeros(length(gas.elements)+1, n+1)
+        elements[1,1] = 1
+        elements[2:end,2:end] .= gas.ele_matrix
+        coefficients = zeros(n+1,15)
+        coefficients[:,1] .= 298.15
+        inert_site = SurfaceMechanism("inert Pt", species, ["Pt"; gas.elements], 1, n, 2e-5,
+            [1.], [195.084; gas.MW], elements, stoich, stoich, stoich, stoich, zeros(0,3),
+            Bool[], zeros(0,1), zeros(0,1), zeros(0,1,4), Int[], Float64[], Float64[], Bool[],
+            fill(2,n+1), coefficients, fill(one_atm,n+1), Float64[], [1.], fill(1/n,n),
+            300., one_atm, "")
+        wall = CatalyticImpingingJet(gas, inert_site; reactants="H2:2,O2:1", mdot=.12)
+        @test_throws ArgumentError set_one_point_control!(wall; temperature=target)
+        mktempdir() do dir
+            parameter = :inlet_flux_scale
+            point = first(pseudo_arclength!(deepcopy(f); parameter, steps=1, ds=.001))
+            checkpoint = joinpath(dir, "valid.npz")
+            save_continuation_checkpoint(checkpoint, f, point; parameter)
+            set_one_point_control!(f; temperature=target, mode=:fixed_fuel)
+            solve!(f; refine_grid=false)
+            controlled_state = copy(f.state)
+            @test_throws ArgumentError pseudo_arclength!(f; parameter, steps=1)
+            @test_throws ArgumentError save_continuation_checkpoint(joinpath(dir,"new.npz"), f, point; parameter)
+            @test_throws ArgumentError restore_continuation_checkpoint!(f, checkpoint)
+            @test f.converged && f.state == controlled_state && !isnothing(f.one_point_control)
+        end
+    end
+
+    @testset "strain rates on a nonuniform grid" begin
+        z = [0., .01, .025, .04, .05]
+        reactants = "H2:2,O2:1,AR:7"
+        opposed = CounterflowPremixedFlame(gas; reactants, mdot_reactants=.12,
+            mdot_products=.06, width=.05, grid=z)
+        twin = CounterflowTwinPremixedFlame(gas; reactants, mdot=.12, width=.05, grid=z)
+        diffusion = CounterflowDiffusionFlame(gas; fuel="H2:1", oxidizer="O2:1",
+            mdot_fuel=.5, mdot_oxidizer=3., width=.05, grid=z)
+        for f in (diffusion, opposed, twin)
+            # The peak at node 3 divides unequal one-sided strain maxima.
+            f.state[1,:] .= [0.3, 0.9, 1.8, 1.1, 0.5]
+            v = f isa CounterflowTwinPremixedFlame ? [2., 1., 3., 4., 0.] : [5., 1., 3., 2., -.5]
+            for j in eachindex(z)
+                rho = f.pressure / (Arrhenius.R * temperature(f)[j] *
+                    sum(f.state[k+1,j]/gas.MW[k] for k in 1:n))
+                f.state[end,j] = rho*v[j]
+            end
+            rates = extinction_strain_rates(f)
+            @test rates.max_axial_strain_rate ≈ 400.
+            if f isa CounterflowTwinPremixedFlame
+                @test rates.oxidizer_max_strain_rate ≈ 100.
+                @test rates.global_strain_rate ≈ 80.
+                @test rates.characteristic_strain_rate ≈ twin_flame_diagnostics(f).characteristic_strain_rate
+                f.state[end,:] .= 0.
+                @test isnan(extinction_strain_rates(f).characteristic_strain_rate)
+            else
+                @test rates.oxidizer_max_strain_rate ≈ 250.
+                @test rates.global_strain_rate ≈ 110.
+                @test isnothing(rates.characteristic_strain_rate)
+            end
+        end
+    end
+
+    @testset "controlled roots of the inlet-flux equations" begin
+        # Start each mode on its own inlet-flux relation. A change of coupling
+        # at fixed control temperature can instead select a different branch.
+        seed = CounterflowDiffusionFlame(gas; fuel="H2:1,AR:2", oxidizer="O2:1,AR:3.76",
+            mdot_fuel=.08, mdot_oxidizer=.09, width=.018, grid)
+        solve!(seed; refine_grid=false)
+        # Reservoir densities use the feed composition, which may differ
+        # from the domain endpoint composition because of diffusive fluxes.
+        rf = seed.pressure/(Arrhenius.R * seed.fuel_temperature * sum(seed.fuel_Y ./ gas.MW))
+        ro = seed.pressure/(Arrhenius.R * seed.oxidizer_temperature * sum(seed.oxidizer_Y ./ gas.MW))
+        for mode in modes
+            f = deepcopy(seed)
+            kwargs = mode === :fixed_ratio ? (; ratio=1.1) : (;)
+            if mode in (:equal_velocity, :equal_momentum, :fixed_ratio)
+                ratio = mode === :equal_velocity ? ro/rf : mode === :equal_momentum ? sqrt(ro/rf) : kwargs.ratio
+                f.oxidizer_mass_flux = ratio * f.fuel_mass_flux
+                solve!(f; refine_grid=false, auto=false)
+            end
+            crossing = minimum(temperature(f)) + .6*(maximum(temperature(f))-minimum(temperature(f)))
+            set_one_point_control!(f; temperature=crossing, mode, decrement=2., kwargs...)
+            solve!(f; refine_grid=false)
+            ctrl = f.one_point_control
+            j = only(findall(==(ctrl.z), f.grid))
+            @test temperature(f)[j] ≈ ctrl.T atol=1e-7
+            if mode in (:fixed_fuel, :fixed_oxidizer)
+                # Give the fixed boundary an admissible, nonzero residual.
+                perturbed = deepcopy(f)
+                fixed = mode === :fixed_fuel ? :fuel_mass_flux : :oxidizer_mass_flux
+                inlet = mode === :fixed_fuel ? 1 : length(f.grid)
+                prescribed = getproperty(seed,fixed)
+                perturbed.state[end,inlet] += 1e-9
+                Arrhenius._store_one_point_fluxes!(perturbed)
+                @test getproperty(perturbed,fixed) === prescribed
+                disable_one_point_control!(perturbed)
+                @test getproperty(perturbed,fixed) === prescribed
+            end
+            if mode === :fixed_ratio
+                limited = deepcopy(f)
+                iterations = Ref(0)
+                @test !Arrhenius._counterflow_newton!(limited,CounterflowWorkspace(limited);
+                    maxiters=0,tolerance=1e-30,iterations)
+                @test 0 < iterations[] <= 100
+
+                # A request above the adiabatic temperature enters the Newton
+                # solve after switching inlet constraints, then exhausts the retry.
+                oldgrid = f.grid
+                before = deepcopy(f)
+                failed = one_point_control!(f;mode=:fixed_fuel,direction=1,max_steps=1,
+                    initial_temperature_decrement=3000.,max_temperature_decrement=3000.,
+                    max_time_steps=0,refine_grid=true)
+                @test isempty(failed) && solver_stats(f).newton_calls > 0
+                @test f.grid == before.grid && f.grid !== oldgrid
+                @test f.state == before.state && f.one_point_control == before.one_point_control
+                @test (f.fuel_mass_flux,f.oxidizer_mass_flux,f.converged) ===
+                      (before.fuel_mass_flux,before.oxidizer_mass_flux,before.converged)
+            end
+            mf, mo = f.fuel_mass_flux, f.oxidizer_mass_flux
+            uf, uo = mf/rf, mo/ro
+            if mode === :equal_velocity
+                @test abs(uf-uo)/max(uf,uo) < 1e-12
+            elseif mode === :equal_momentum
+                @test abs(rf*uf^2-ro*uo^2)/(rf*uf^2) < 1e-12
+            elseif mode === :fixed_ratio
+                @test abs(mo/mf-kwargs.ratio) < 1e-12
+            elseif mode === :fixed_fuel
+                @test mf == seed.fuel_mass_flux
+            else
+                @test mo == seed.oxidizer_mass_flux
+            end
+            physical = vcat(f.state[1:n+1,:], f.state[end-2:end,:])
+            controlled_residual = counterflow_residual!(similar(f.state), f)
+            disable_one_point_control!(f)
+            @test f.state == physical
+            @test (f.fuel_mass_flux, f.oxidizer_mass_flux) == (mf, mo)
+            restored = counterflow_residual!(similar(f.state), f)
+            @test restored[1:n+1,:] == controlled_residual[1:n+1,:]
+            @test restored[end-2,:] == controlled_residual[end-2,:]
+            residual = norm(restored, Inf)
+            @test residual < 1e-8
+            println("ONE_POINT_EQUIVALENCE ", (;mode, residual, mf, mo))
+        end
+    end
+
+    @testset "pruning protects a removable control coordinate" begin
+        f = deepcopy(flame)
+        f.state .= f.state[:,1:1]
+        f.state[1,:] .= range(.8,1.2;length=length(f.grid))
+        f.state[1,end] = 2.
+        f.state[end,:] .= 0.
+        unpinned = deepcopy(f)
+        criteria = (;ratio=4.,slope=.8,curve=.8,prune=.4)
+        Arrhenius._refine_flame!(unpinned;criteria...)
+        z = first(setdiff(f.grid,unpinned.grid))
+        j = only(findall(==(z),f.grid))
+        set_one_point_control!(f;temperature=temperature(f)[j],mode=:fixed_oxidizer)
+        @test f.one_point_control.z == z
+        @test Arrhenius._refine_flame!(f;criteria...)
+        @test z in f.grid
+    end
+
+    @testset "fixed fuel, opposite temperature flanks" begin
+        v = velocity(flame)
+        initial_strain = (abs(first(v)) + abs(last(v))) / (last(grid)-first(grid))
+        for side in (:oxidizer, :fuel)
+            f = deepcopy(flame)
+            p = only(one_point_control!(f; mode=:fixed_fuel, side,
+                temperature_decrement_schedule=[2.]))
+            @test p.mode === :fixed_fuel && p.side === side
+            @test p.fuel_mass_flux == flame.fuel_mass_flux
+            @test p.grid[p.control_index] == p.control_point.z
+            @test p.control_temperature ≈ temperature(flame)[p.control_index]-2 atol=1e-8
+            peak = argmax(temperature(flame))
+            if side === :oxidizer
+                @test p.control_index > peak
+                @test p.global_strain_rate > initial_strain
+            else
+                @test p.control_index < peak
+                @test p.global_strain_rate < initial_strain
+            end
+            println("ONE_POINT_SIGN ", (;side, initial_strain, strain=p.global_strain_rate))
+        end
+    end
+end
+
+@testset "Twin flame crosses the extinction fold under one-point control" begin
+    gas = CreateSolution(joinpath(@__DIR__, "..", "mechanism", "h2o2.yaml"))
+    seed = CounterflowTwinPremixedFlame(gas; reactants="H2:1.6,O2:1,AR:7",
+        mdot=.12, T=373., P=.05one_atm, width=.2)
+    solve!(seed)
+    # Approach the fold on the stable branch using prescribed inlet flux.
+    for i in 1:10
+        seed.fuel_mass_flux *= 1.3
+        solve!(seed; refine_grid=false, auto=false)
+    end
+    for adaptive in (false, true)
+        f = deepcopy(seed)
+        points = one_point_control!(f; max_steps=14, initial_temperature_decrement=20.,
+            max_temperature_decrement=60., refine_grid=adaptive)
+        @test length(points) >= 3
+        if length(points) >= 3
+            flux = [p.fuel_mass_flux for p in points]
+            peak = argmax(flux)
+            @test 1 < peak < length(points)
+            @test flux[peak] > 1.01*max(flux[1], flux[end])
+            @test points[end].max_temperature < points[peak].max_temperature
+            @test all(p -> p.mode === :fixed_oxidizer && p.side === :fuel &&
+                p.oxidizer_mass_flux == 0.0, points)
+            @test all(p -> p.grid[p.control_index] == p.control_point.z &&
+                1000p.state[1,p.control_index] ≈ p.control_temperature, points)
+            @test adaptive ? any(p -> p.grid != seed.grid, points) : all(p -> p.grid == seed.grid, points)
+            @test f.converged && points[end].state == f.state
+            println("ONE_POINT_TWIN_FOLD ", (;adaptive, peak, points=length(points),
+                flux=(flux[1], flux[peak], flux[end]), nodes=length(f.grid)))
+        end
+    end
+end
+
+@testset "Two-point middle branch to one-point traceback" begin
+    gas = CreateSolution(joinpath(@__DIR__, "..", "mechanism", "h2o2.yaml"))
+    z = collect(range(0., .02; length=44))
+    f = CounterflowDiffusionFlame(gas; fuel="H2:1,AR:4", oxidizer="O2:1,AR:3.76",
+        mdot_fuel=.09, mdot_oxidizer=.12, width=.02, grid=z)
+    solve!(f; refine_grid=false)
+    branch = two_point_control!(f; max_steps=78, initial_temperature_decrement=12.,
+        max_temperature_decrement=30., unstable_control_spacing=.85)
+    peak = argmax(p.max_strain_rate for p in branch)
+    @test 1 < peak < length(branch)
+    if peak < length(branch)
+        middle = last(branch)
+        @test middle.max_temperature < branch[peak].max_temperature
+        @test middle.max_strain_rate < branch[peak].max_strain_rate
+        disable_two_point_control!(f)
+        back = one_point_control!(f; direction=1, mode=:fixed_ratio, side=:fuel, max_steps=10,
+            initial_control_spacing=.92, unstable_control_spacing=.97,
+            initial_temperature_decrement=4., max_temperature_decrement=12.)
+        @test length(back) >= 3
+        if length(back) >= 3
+            a = [p.max_strain_rate for p in back]
+            turn = argmax(a)
+            @test 1 < turn < length(back)
+            @test a[turn] > middle.max_strain_rate
+            @test back[end].max_temperature > back[turn].max_temperature > middle.max_temperature
+            @test all(p -> p.temperature_decrement < 0 && p.grid == z, back)
+            @test f.converged && f.state == back[end].state
+            println("ONE_POINT_HANDOFF ", (;peak, turn, points=length(back),
+                strain=(middle.max_strain_rate, a[turn], a[end])))
+        end
     end
 end
