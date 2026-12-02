@@ -7,28 +7,107 @@ using Test, Arrhenius, NPZ
         grid=collect(range(0,.018;length=12))
         f=CounterflowDiffusionFlame(gas;fuel="H2:1",oxidizer="O2:1",
             mdot_fuel=.5,mdot_oxidizer=3.,T_oxidizer=500.,width=.018,grid)
+        @test continuation_stats(f).termination_reason === :not_run
         solve!(f;refine_grid=false,max_time_steps=100)
+        for invalid in ((;jacobian_age=-1), (;target_corrector_iters=0), (;stop_after_turning_points=0),
+                (;steps_after_turning_point=-1), (;parameter_bounds=(2.0,1.0)), (;min_temperature=NaN))
+            @test_throws ArgumentError pseudo_arclength!(f;invalid...)
+        end
+        initial=deepcopy(f)
         base=(f.fuel_mass_flux,f.oxidizer_mass_flux)
-        curve=pseudo_arclength!(f;parameter=:inlet_flux_scale,steps=2,ds=.01,tolerance=1e-7)
-        @test length(curve)==3
-        @test all(p->p.residual_inf<1e-7,curve)
-        @test all(diff([p.arclength for p in curve]).>0)
-        @test curve[2].parameter>curve[1].parameter
-        @test f.fuel_mass_flux≈base[1]*curve[end].parameter rtol=1e-10
-        @test f.oxidizer_mass_flux≈base[2]*curve[end].parameter rtol=1e-10
-        @test all(size(p.state)==size(f.state) for p in curve)
-        @test all(p->p.max_strain_rate>0,curve)
-        @test !any(p.turning_point for p in curve)
-        checkpoint=joinpath(mktempdir(),"counterflow-continuation.npz")
-        save_continuation_checkpoint(checkpoint,f,curve[2];parameter=:inlet_flux_scale)
-        f2=CounterflowDiffusionFlame(gas;fuel="H2:1",oxidizer="O2:1",
-            mdot_fuel=.5,mdot_oxidizer=3.,T_oxidizer=500.,width=.018,grid)
-        resumed=pseudo_arclength!(f2;restart=checkpoint,steps=1,tolerance=1e-7)
-        rm(dirname(checkpoint);recursive=true,force=true)
-        @test resumed[1].state==curve[2].state
-        @test resumed[1].arclength==curve[2].arclength
-        @test resumed[2].parameter≈curve[3].parameter rtol=1e-12
-        @test resumed[2].state≈curve[3].state rtol=1e-9 atol=1e-10
+        for jacobian_age in (0,5)
+            f=deepcopy(initial)
+            # Exercise the default as well as explicit full Newton.
+            age_options=jacobian_age==5 ? (;) : (;jacobian_age)
+            curve=pseudo_arclength!(f;parameter=:inlet_flux_scale,steps=2,ds=.01,tolerance=1e-7,age_options...)
+            stats=continuation_stats(f)
+            @test length(curve)==3
+            @test all(p->p.residual_inf<1e-7,curve)
+            @test all(diff([p.arclength for p in curve]).>0)
+            @test curve[2].parameter>curve[1].parameter
+            @test f.fuel_mass_flux≈base[1]*curve[end].parameter rtol=1e-10
+            @test f.oxidizer_mass_flux≈base[2]*curve[end].parameter rtol=1e-10
+            @test all(size(p.state)==size(f.state) for p in curve)
+            @test all(p->p.max_strain_rate>0,curve)
+            @test !any(p.turning_point for p in curve)
+            weak_flame=mktempdir() do dir
+                checkpoint=joinpath(dir,"counterflow-continuation.npz")
+                save_continuation_checkpoint(checkpoint,f,curve[2];parameter=:inlet_flux_scale)
+                @test String(NPZ.npzread(checkpoint)["format_utf8"])=="arrhenius-counterflow-continuation-v1"
+                f2=CounterflowDiffusionFlame(gas;fuel="H2:1",oxidizer="O2:1",
+                    mdot_fuel=.5,mdot_oxidizer=3.,T_oxidizer=500.,width=.018,grid)
+                resumed=pseudo_arclength!(f2;restart=checkpoint,steps=1,tolerance=1e-7,age_options...)
+                @test resumed[1].state==curve[2].state
+                @test resumed[1].arclength==curve[2].arclength
+                @test resumed[2].parameter≈curve[3].parameter rtol=1e-12
+                @test resumed[2].state≈curve[3].state rtol=1e-9 atol=1e-10
+                println("CONTINUATION_CHECKPOINT ", (;jacobian_age,stats,resumed_stats=continuation_stats(f2),
+                    parameter_error=abs(resumed[2].parameter-curve[3].parameter),
+                    state_error=maximum(abs,resumed[2].state-curve[3].state)))
+                WeakRef(f2)
+            end
+            GC.gc()
+            @test isnothing(weak_flame.value)
+        end
+
+        @testset "continuation engineering controls" begin
+            options=(;parameter=:inlet_flux_scale,tolerance=1e-7)
+            seed=deepcopy(initial)
+            probe=pseudo_arclength!(seed;options...,steps=1,ds=.01)
+            # The reversed tangent predicts a negative parameter for both the first step and its first halving.
+            oversized=2.5probe[1].parameter/probe[1].tangent_parameter
+            recovered=deepcopy(initial)
+            retry=pseudo_arclength!(recovered;options...,steps=1,direction=-1,ds=oversized,min_ds=.0001)
+            retry_stats=continuation_stats(recovered)
+            @test retry[1].parameter+oversized*retry[1].tangent_parameter <= 0
+            @test retry_stats.rejected_steps >= 2
+            @test retry_stats.accepted_steps == 1
+            @test retry_stats.steps == retry_stats.accepted_steps+retry_stats.rejected_steps
+            @test retry[2].arclength == oversized/2.0^retry_stats.rejected_steps
+            @test recovered.converged && recovered.state == retry[end].state
+            @test recovered.fuel_mass_flux ≈ base[1]*retry[end].parameter rtol=1e-10
+            @test recovered.oxidizer_mass_flux ≈ base[2]*retry[end].parameter rtol=1e-10
+            @test retry[end].residual_inf < options.tolerance
+            println("CONTINUATION_HALVING ", (;oversized,accepted_ds=retry[2].arclength,retry_stats))
+
+            failed=deepcopy(initial)
+            @test_throws ErrorException pseudo_arclength!(failed;options...,steps=1,direction=-1,
+                ds=oversized,min_ds=oversized)
+            failed_stats=continuation_stats(failed)
+            @test failed_stats.rejected_steps == 1
+            @test failed_stats.accepted_steps == 0
+            @test failed_stats.corrector_iters == 0
+            @test failed_stats.termination_reason == :min_ds
+            @test failed.converged && failed.state == initial.state
+            @test (failed.fuel_mass_flux,failed.oxidizer_mass_flux) == base
+            println("CONTINUATION_MINIMUM_STEP ", failed_stats)
+
+            stopped=deepcopy(initial)
+            pmax=(probe[1].parameter+probe[2].parameter)/2
+            points=pseudo_arclength!(stopped;options...,steps=4,ds=.01,parameter_bounds=(.9,pmax))
+            bound_stats=continuation_stats(stopped)
+            @test length(points) == 2
+            @test points[1].parameter < pmax < points[end].parameter
+            @test bound_stats.accepted_steps == 1
+            @test bound_stats.rejected_steps == 0
+            @test bound_stats.termination_reason == :parameter_bounds
+            @test stopped.converged && stopped.state == points[end].state
+
+            min_temperature=points[end].max_temperature+1
+            cold=pseudo_arclength!(stopped;options...,steps=4,ds=.01,min_temperature)
+            temp_stats=continuation_stats(stopped)
+            @test length(cold) == 1
+            @test cold[end].max_temperature < min_temperature
+            @test temp_stats.steps == 0
+            @test temp_stats.termination_reason == :min_temperature
+            @test stopped.converged && stopped.state == points[end].state
+            println("CONTINUATION_STOP ", (;bound_stats,temp_stats,pmax,min_temperature))
+
+            conservative=pseudo_arclength!(deepcopy(initial);options...,steps=1,ds=.01,target_corrector_iters=1)
+            @test conservative[end].minimum_step <= conservative[end].next_step < probe[end].next_step
+            @test probe[end].next_step <= probe[end].maximum_step
+
+        end
 
         controlled=two_point_control!(f;max_steps=1)
         @test length(controlled)==1
@@ -94,6 +173,7 @@ end
             f.state[gas.n_species+3,:] .= vec(Float64.(ref["initial_Lambda"])) ./ Arrhenius._counterflow_Lscale
             f.state[end,:] .= rho .* vec(Float64.(ref["initial_velocity_m_s"]))
             f.converged=true
+            hot_seed=mechanism_name=="gri30.yaml" ? deepcopy(f) : nothing
             schedule=vec(Float64.(ref["curve_temperature_decrement_K"]))
             curve=two_point_control!(f;max_steps=length(schedule),temperature_decrement_schedule=schedule)
             refT=vec(Float64.(ref["Tmax_curve_K"]))
@@ -134,6 +214,27 @@ end
             @test abs(curve[native_peak].max_strain_rate-refA[cantera_peak])/refA[cantera_peak]<1e-3
             @test abs(curve[native_peak].max_temperature-refT[cantera_peak])/refT[cantera_peak]<1e-3
             if mechanism_name=="h2o2.yaml"
+                @testset "stop after a physical turning point" begin
+                    turn_index=nothing
+                    for delay in (0,2)
+                        flame=deepcopy(f)
+                        points=pseudo_arclength!(flame;parameter=:control_temperature,steps=160,ds=.003,
+                            min_ds=1e-7,max_ds=.003,tolerance=1e-7,max_corrector_iters=36,
+                            target_corrector_iters=36,state_scale=1000.,stop_after_turning_points=1,
+                            steps_after_turning_point=delay)
+                        stats=continuation_stats(flame)
+                        delay==0 && (turn_index=length(points))
+                        @test findall(p->p.turning_point,points) == [turn_index]
+                        @test length(points) == turn_index+delay
+                        @test stats.turning_points == 1
+                        @test stats.accepted_steps == length(points)-1
+                        @test stats.steps == stats.accepted_steps+stats.rejected_steps
+                        @test stats.termination_reason == :turning_points
+                        @test all(p->p.residual_inf<1e-7,points)
+                        @test flame.converged && flame.state == points[end].state
+                        println("CONTINUATION_TURN_STOP ", (;delay,turn_index,stats))
+                    end
+                end
                 fold_state=copy(f.state); fold_control=f.control_points
                 fold_mf=f.fuel_mass_flux; fold_mo=f.oxidizer_mass_flux
                 arc_t0=time_ns()
@@ -160,7 +261,110 @@ end
                 @test abs(minus[1].max_temperature-refT[cantera_peak])/refT[cantera_peak]<1e-3
                 println("CONTROLLED_ARC_N12 direction=+1 ", (steps=length(plus)-1, seconds=plus_seconds, end_control_T=plus[end].parameter, peak_strain=maximum(p.max_strain_rate for p in plus)))
                 println("CONTROLLED_ARC_N12 direction=-1 ", (steps=length(minus)-1, seconds=minus_seconds, end_control_T=minus[end].parameter, peak_strain=maximum(p.max_strain_rate for p in minus)))
+            else
+                @testset "Jacobian reuse through a physical turning point" begin
+                    hot_seed.fuel_mass_flux=only(ref["fuel_mdot"])
+                    hot_seed.oxidizer_mass_flux=only(ref["oxidizer_mdot"])
+                    solve!(hot_seed;refine_grid=false,max_time_steps=200,max_points=length(z))
+                    options=(;parameter=:inlet_flux_scale,steps=160,ds=.025,min_ds=5e-5,max_ds=.025,
+                        target_corrector_iters=36,max_corrector_iters=36,parameter_scale=1.,state_scale=1000.,
+                        tolerance=1e-8,stop_after_turning_points=1,steps_after_turning_point=2)
+                    chord=deepcopy(hot_seed)
+                    age5=pseudo_arclength!(chord;options...,jacobian_age=5)
+                    chord_stats=continuation_stats(chord)
+                    full_newton=deepcopy(hot_seed)
+                    age0=pseudo_arclength!(full_newton;options...,jacobian_age=0)
+                    full_stats=continuation_stats(full_newton)
+                    @test length(age0) == length(age5)
+                    turn=length(age5)-2
+                    @test findall(p->p.turning_point,age0) == findall(p->p.turning_point,age5) == [turn]
+                    @test full_stats.termination_reason == chord_stats.termination_reason == :turning_points
+                    @test full_stats.accepted_steps == chord_stats.accepted_steps == length(age5)-1
+                    @test all(p->p.residual_inf<options.tolerance,age0)
+                    @test all(p->p.residual_inf<options.tolerance,age5)
+                    @test age0[turn].parameter ≈ age5[turn].parameter rtol=1e-4
+                    @test age0[turn].max_temperature ≈ age5[turn].max_temperature rtol=1e-4
+                    @test age0[turn].max_strain_rate ≈ age5[turn].max_strain_rate rtol=1e-4
+                    @test chord_stats.jacobian_evals <= .9full_stats.jacobian_evals
+                    @test chord_stats.linear_solves >= chord_stats.jacobian_evals
+                    @test chord_stats.corrector_iters >= chord_stats.accepted_steps
+                    @test 0 <= chord_stats.deflated_solves <= chord_stats.linear_solves
+                    println("CONTINUATION_JACOBIAN_AGE ", (;turn,age0=full_stats,age5=chord_stats,
+                        strain_age0=age0[turn].max_strain_rate,strain_age5=age5[turn].max_strain_rate,
+                        temperature_age0=age0[turn].max_temperature,temperature_age5=age5[turn].max_temperature,
+                        max_residual_age0=maximum(p->p.residual_inf,age0),
+                        max_residual_age5=maximum(p->p.residual_inf,age5)))
+                end
             end
         end
+    end
+end
+
+using LinearAlgebra
+
+@testset "Continuation general-band matvec and Chan DBE" begin
+    function pack_band(A, kl, ku)
+        n = size(A, 2)
+        ab = zeros(2kl + ku + 1, n)
+        for j in 1:n, i in max(1, j-ku):min(n, j+kl)
+            ab[kl+ku+1+i-j, j] = A[i,j]
+        end
+        return ab
+    end
+    A = [3.0 -2 0 0; 1 4 5 0; 6 7 -3 2; 0 8 9 4]
+    ab = pack_band(A, 2, 1)
+    ab[1:2, :] .= NaN  # LAPACK's extra pivot-fill rows are not part of A.
+    v = [1.2, -3.4, 2.5, 0.7]
+    @test Arrhenius._banded_matvec!(similar(v), ab, 2, 1, v) ≈ A*v rtol=1e-14
+
+    # The first zero pivot triggers the shift, which then zeros the second diagonal.
+    ab = pack_band(Diagonal([0.0, -sqrt(eps(Float64)), 1.0]), 1, 1)
+    @test isnothing(Arrhenius._continuation_factor!((band=copy(ab), jacobian=similar(ab)), 1, 3))
+
+    # Distinct left/right singular directions, with an exactly rank-one block at zero.
+    U = [0.6 -0.8; 0.8 0.6]
+    V = [1.0 1.0; -1.0 1.0] / sqrt(2)
+    b = [0.4, -0.8, 1.2, 0.9]
+    c = [0.6, 0.7, -0.5, 0.2]
+    d = 0.35
+    f = [-0.82, 0.23, 1.34, -0.58]
+    g = -1.18
+    work = Arrhenius._continuation_dbe_workspace(length(f))
+    for sigma in (1e-6, 1e-10, 1e-14, 0.)
+        A = zeros(4, 4)
+        A[1:2, 1:2] = U * Diagonal([1.0, sigma]) * V'
+        A[3:4, 3:4] = [2.0 0.75; -0.125 1.5]
+        @test isapprox(minimum(svdvals(A)), sigma; atol=3eps())
+        ab = pack_band(A, 1, 1)
+        iszero(sigma) && (ab[1,:] .= NaN)  # Pivot-fill storage must not affect the shift.
+        w = (band=copy(ab), jacobian=similar(ab))
+        piv, shifted = Arrhenius._continuation_factor!(w, 1, length(f))
+        @test shifted == iszero(sigma)
+        @test isequal(w.jacobian, ab)
+        x = similar(f)
+        dp = Arrhenius._bordered_solve_chan_dbe!(x, w.jacobian, w.band, piv, 1, 1,
+                                                 f, b, c, d, g, work)
+        M = [A b; c' d]
+        residual = norm(M * [x; dp] - [f; g], Inf)
+        @test residual < 1e-12
+        @test work.solves[] in (6, 7)  # Four inverse iterations, two RHSs, optional refinement.
+        naive_residual = if shifted
+            Inf  # Unshifted A has a zero pivot, making ordinary elimination undefined.
+        else
+            y, z = A \ f, A \ b
+            naive_dp = (g - dot(c, y)) / (d - dot(c, z))
+            norm(M * [y - naive_dp*z; naive_dp] - [f; g], Inf)
+        end
+        @test naive_residual > 1e-12
+        # Exercise the same automatic selection used by the flame corrector.
+        buffers = Arrhenius._continuation_workspace(zeros(2,2))
+        buffers.r .= reshape(-f, 2, 2)
+        buffers.fp .= reshape(b, 2, 2)
+        buffers.cu .= reshape(c, 2, 2)
+        stats = Arrhenius._ContinuationStats()
+        auto_dp = Arrhenius._continuation_newton_step!(stats, buffers, w, piv, shifted, 1, d, -g)
+        @test stats.deflated_solves == (sigma <= 1e-10)
+        @test norm(M * [buffers.rhs; auto_dp] - [f; g], Inf) < (sigma <= 1e-10 ? 1e-12 : 1e-8)
+        println("CHAN_DBE ", (; sigma, shifted, residual, naive_residual, solves=work.solves[]))
     end
 end
