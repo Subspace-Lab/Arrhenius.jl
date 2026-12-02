@@ -302,26 +302,44 @@ end
 
 const _ExtinctionFlame = Union{CounterflowDiffusionFlame,CounterflowPremixedFlame,CounterflowTwinPremixedFlame}
 
-function _extinction_velocity_rates(f)
-    v=velocity(f)
+function _extinction_velocity_rates(f, v=velocity(f), peak=argmax(@view f.state[1,:]))
     z=f.grid
-    peak=argmax(@view f.state[1,:])
     twin=f isa CounterflowTwinPremixedFlame
     rates=[abs(_axial_gradient(v,z,j)) for j in eachindex(z)]
-    oxidizer=twin ? maximum(@view rates[1:peak]) : maximum(@view rates[peak:end])
+    fuel=maximum(@view rates[1:peak])
+    oxidizer=twin ? fuel : maximum(@view rates[peak:end])
     global_rate=(twin ? 2abs(v[1]) : abs(v[1])+abs(v[end]))/(z[end]-z[1])
-    return (; max_axial_strain_rate=maximum(rates), oxidizer_max_strain_rate=oxidizer,
-        global_strain_rate=global_rate)
+    return (; max_axial_strain_rate=maximum(rates), fuel_max_strain_rate=fuel,
+        oxidizer_max_strain_rate=oxidizer, global_strain_rate=global_rate)
 end
 
-"""Return maximum axial, oxidizer-side, global and twin characteristic strain rates [1/s].
+function _premixed_characteristic_strain(v, z, peak)
+    d = abs.(diff(v) ./ diff(z))
+    hi = min(peak, length(d))
+    hi > 2 || return NaN
+    expansion = argmax(@view d[1:hi])
+    expansion > 2 || return NaN
+    preheat = argmin(@view v[1:expansion-1])
+    preheat > 1 && v[preheat] < v[1] &&
+        v[preheat] < maximum(@view v[preheat+1:peak]) || return NaN
+    return maximum(@view d[1:preheat-1])
+end
 
-The twin calculation uses its reactant side and stored inlet-to-symmetry width.
-The characteristic rate is `NaN` for an unresolved preheat minimum and `nothing`
-for a two-inlet flame.
+"""Return axial and inlet-based extinction strain rates in s⁻¹.
+
+`max_axial_strain_rate` is the maximum absolute nodal velocity gradient.
+`fuel_max_strain_rate` and `oxidizer_max_strain_rate` restrict it to each side
+of the temperature peak, including the peak. For twins both use the reactant side.
+`global_strain_rate` divides the sum of the inlet speed magnitudes by the width
+(twins use twice the reactant speed and the inlet-to-symmetry width).
+`characteristic_strain_rate` uses the largest absolute forward gradient upstream
+of the premixed preheat velocity minimum, or `NaN` if unresolved. Diffusion
+flames return `nothing` for this diagnostic.
 """
 function extinction_strain_rates(f::_ExtinctionFlame)
-    rates=_extinction_velocity_rates(f)
+    v=velocity(f)
+    peak=argmax(@view f.state[1,:])
+    rates=_extinction_velocity_rates(f,v,peak)
     characteristic=if f isa CounterflowTwinPremixedFlame
         try
             twin_flame_diagnostics(f).characteristic_strain_rate
@@ -329,6 +347,8 @@ function extinction_strain_rates(f::_ExtinctionFlame)
             err isa ArgumentError || rethrow()
             NaN
         end
+    elseif f isa CounterflowPremixedFlame
+        _premixed_characteristic_strain(v,f.grid,peak)
     end
     return (; rates..., characteristic_strain_rate=characteristic)
 end

@@ -1,6 +1,52 @@
-# julia --project=. example/flames/chemkin_flame_extinction.jl [twin|diffusion|both]
+# julia --project=. example/flames/chemkin_flame_extinction.jl [premixed_n2|twin|diffusion|all]
 using Arrhenius
 using LinearAlgebra
+using Printf
+
+function premixed_n2_extinction(gas)
+    reactants, products = "CH4:1,O2:2,N2:7.52", "N2:1"
+    inlet_density(x) = one_atm * dot(mole_fractions(gas, x), gas.MW) / (Arrhenius.R * 296.)
+    rho_mix, rho_n2 = inlet_density(reactants), inlet_density(products)
+    mdot_reactants = 0.80 * rho_mix
+    mdot_products = mdot_reactants * sqrt(rho_n2 / rho_mix)
+    f = CounterflowPremixedFlame(gas; reactants, products, T_reactants=296., T_products=296.,
+        P=one_atm, width=.014, grid=range(0., .014; length=61), mdot_reactants,
+        mdot_products)
+    solve!(f; ratio=3., slope=.1, curve=.1, prune=0.)
+    # Approach the fold on the stable branch while retaining equal inlet momentum.
+    for speed in (.95, 1.1, 1.3, 1.5, 1.7, 1.85, 2., 2.1)
+        scale = speed / .80
+        set_mass_flux!(f; reactants=mdot_reactants * scale, products=mdot_products * scale)
+        solve!(f; ratio=3., slope=.1, curve=.1, prune=.02, auto=false)
+    end
+    points = one_point_control!(f; mode=:equal_momentum, side=:fuel, refine_grid=true,
+        initial_control_spacing=.995, unstable_control_spacing=.999,
+        initial_temperature_decrement=6., max_temperature_decrement=6.,
+        target_delta_Tmax=10., max_steps=35, max_time_steps=0, max_consecutive_errors=12)
+    isempty(points) && error("The premixed methane/air–nitrogen trace returned no solutions")
+
+    println("GRI-Mech 3.0, premixed methane/air opposed by pure nitrogen")
+    println("Step  Tmax(K)  VFuel(cm/s)  VOxid(cm/s)  KGlobal(/s)  KExt(/s)  KFuel(/s)  KOxid(/s)")
+    rates = map(enumerate(points)) do (i, p)
+        f.grid, f.state = p.grid, p.state
+        r = extinction_strain_rates(f)
+        v = velocity(f)
+        @printf("%4d %8.2f %12.3f %12.3f %12.3f %9.3f %10.3f %10.3f\n",
+            i, p.max_temperature, 100first(v), 100last(v), r.global_strain_rate,
+            r.characteristic_strain_rate, r.fuel_max_strain_rate, r.oxidizer_max_strain_rate)
+        r
+    end
+    fold = argmax(p.fuel_mass_flux for p in points)
+    kext_turn = argmax(r.characteristic_strain_rate for r in rates)
+    1 < fold < length(points) && 1 < kext_turn < length(points) &&
+        last(points).max_temperature < points[fold].max_temperature ||
+        error("The premixed trace did not bracket both the mass-flux and KExt maxima")
+    println("Mass-flux maximum at step $fold, KExt maximum at step $kext_turn.")
+    println("CHEMKIN Tutorial 2.3.10 (17 species), step 425: Tmax ≈ 1775–1780 K, ",
+        "VFuel ≈ 203 and VOxid ≈ -201 cm/s, KGlobal = 289.42, KExt ≈ 550, ",
+        "KFuel ≈ 2500 and KOxid ≈ 1400 /s.")
+    return (; points, fold, kext_turn, rates)
+end
 
 function twin_extinction(gas)
     f = CounterflowTwinPremixedFlame(gas; reactants="CH4:1,O2:2,N2:7.52",
@@ -21,10 +67,7 @@ function twin_extinction(gas)
     sample.one_point_control = merge(sample.one_point_control, p.control_point)
     rates = extinction_strain_rates(sample)
     println("Twin mass-flux turn, step $i of $(length(points)), Tmax=$(p.max_temperature) K")
-    println("Strain rates [1/s] ", rates, "   Chemkin Figure 14.3 reports 550 /s")
-    # Chemkin also describes average nozzle speed divided by nozzle separation.
-    # For equal-speed nozzles the physical separation is twice the stored half-width.
-    println("Average nozzle speed / full separation = ", rates.global_strain_rate/4, " /s")
+    println("Twin strain rates [1/s] ", rates)
     return (; points, fold=i, rates)
 end
 
@@ -64,10 +107,11 @@ function diffusion_extinction(gas)
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
-    which = isempty(ARGS) ? "both" : only(ARGS)
-    which in ("twin","diffusion","both") || error("expected twin, diffusion or both")
+    which = isempty(ARGS) ? "all" : only(ARGS)
+    which in ("premixed_n2","twin","diffusion","all") || error("expected premixed_n2, twin, diffusion or all")
     BLAS.set_num_threads(1)
     gas = CreateSolution(joinpath(@__DIR__,"..","..","mechanism","gri30.yaml"))
-    which in ("twin","both") && twin_extinction(gas)
-    which in ("diffusion","both") && diffusion_extinction(gas)
+    which in ("premixed_n2","all") && premixed_n2_extinction(gas)
+    which in ("twin","all") && twin_extinction(gas)
+    which in ("diffusion","all") && diffusion_extinction(gas)
 end

@@ -540,15 +540,26 @@ end
             rates = extinction_strain_rates(f)
             @test rates.max_axial_strain_rate ≈ 400.
             if f isa CounterflowTwinPremixedFlame
+                @test rates.fuel_max_strain_rate ≈ 100.
                 @test rates.oxidizer_max_strain_rate ≈ 100.
                 @test rates.global_strain_rate ≈ 80.
                 @test rates.characteristic_strain_rate ≈ twin_flame_diagnostics(f).characteristic_strain_rate
                 f.state[end,:] .= 0.
                 @test isnan(extinction_strain_rates(f).characteristic_strain_rate)
             else
+                @test rates.fuel_max_strain_rate ≈ 400.
                 @test rates.oxidizer_max_strain_rate ≈ 250.
                 @test rates.global_strain_rate ≈ 110.
-                @test isnothing(rates.characteristic_strain_rate)
+                if f isa CounterflowDiffusionFlame
+                    @test isnothing(rates.characteristic_strain_rate)
+                else
+                    @test isnan(rates.characteristic_strain_rate)
+                    # A steep downstream drop alone cannot define a preheat minimum.
+                    f.state[1,:] .= .3
+                    f.state[1,end] = .301
+                    f.state[end,:] .= density(f) .* [5., 4.9, 4.8, 1., -.5]
+                    @test isnan(extinction_strain_rates(f).characteristic_strain_rate)
+                end
             end
         end
     end
@@ -675,6 +686,38 @@ end
             println("ONE_POINT_SIGN ", (;side, initial_strain, strain=p.global_strain_rate))
         end
     end
+end
+
+@testset "Premixed methane/air opposed by nitrogen under equal momentum" begin
+    gas = CreateSolution(joinpath(@__DIR__, "..", "mechanism", "gri30.yaml"))
+    reactants, products = "CH4:1,O2:2,N2:7.52", "N2:1"
+    rho(x) = one_atm * dot(mole_fractions(gas, x), gas.MW) / (Arrhenius.R * 300.)
+    rf, ro = rho(reactants), rho(products)
+    mf = .8rf
+    f = CounterflowPremixedFlame(gas; reactants, products, T_products=300.,
+        width=.014, grid=range(0., .014; length=61),
+        mdot_reactants=mf, mdot_products=mf * sqrt(ro/rf))
+    solve!(f; refine_grid=false)
+    p = only(one_point_control!(f; mode=:equal_momentum, side=:fuel,
+        temperature_decrement_schedule=[2.]))
+    @test f.converged && p.max_temperature > 1800
+    @test abs((p.oxidizer_mass_flux^2/ro) / (p.fuel_mass_flux^2/rf) - 1) < 1e-12
+    disable_one_point_control!(f)
+    @test norm(counterflow_residual!(similar(f.state), f), Inf) < 1e-8
+
+    v, z = velocity(f), f.grid
+    peak = argmax(temperature(f))
+    # Identify the first change from deceleration to acceleration on the hot jet.
+    preheat = first(j for j in 2:peak-1 if v[j-1] > v[j] < v[j+1])
+    upstream = maximum((v[j]-v[j+1])/(z[j+1]-z[j]) for j in 1:preheat-1)
+    nodal = abs.(vcat((v[2]-v[1])/(z[2]-z[1]),
+        (v[3:end]-v[1:end-2]) ./ (z[3:end]-z[1:end-2]), (v[end]-v[end-1])/(z[end]-z[end-1])))
+    rates = extinction_strain_rates(f)
+    @test rates.characteristic_strain_rate ≈ upstream
+    @test 0 < rates.characteristic_strain_rate < rates.fuel_max_strain_rate
+    @test rates.fuel_max_strain_rate ≈ maximum(nodal[1:peak])
+    @test rates.oxidizer_max_strain_rate ≈ maximum(nodal[peak:end])
+    @test rates.global_strain_rate ≈ (first(v)-last(v)) / (last(z)-first(z))
 end
 
 @testset "Twin flame crosses the extinction fold under one-point control" begin
