@@ -93,6 +93,7 @@ paying for temperature recovery. These single-host samples are not a universal
 performance guarantee. Stored energy drifted 254 Float64 ULPs (2.91e-8 J total);
 independently reconstructed energy drifted 2.94e-8 J, within the original 1e-7 J
 physical bound. This is bounded physical error, not exact floating conservation.
+
 The custom root inverse does not implement Cantera's separate full-temperature-
 range fallback; failed bracketing/convergence throws.
 
@@ -110,3 +111,31 @@ messages. Public property/RHS/Jacobian calls retain their existing exception typ
 This does not add recovery around exceptions thrown directly by an ODE RHS or
 Jacobian callback, or change any other reactor adapter. The physical `1e-7 J`
 criterion and the default temperature-coordinate limitation of #59 remain unchanged.
+
+## Solid-particle diffusion during a current interruption
+
+`SphericalParticleDiffusion` solves Fickian diffusion in a single particle
+with constant diffusivity and prescribed outward molar flux. For a
+one-electron intercalation reaction, convert the local particle-interface
+current density to molar flux by dividing it by Faraday's constant, using
+the sign convention that positive flux removes material. Use the
+`example/reactors` Julia environment for the integration example.
+
+~~~julia
+using Arrhenius
+include("example/reactors/surface_solver.jl")
+
+particle = SphericalParticleDiffusion(radius=5e-6, diffusivity=1e-14, shells=32)
+pulse = solve_particle_diffusion(particle, (0.0, 500.0);
+    initial_concentration=25000.0, surface_flux=2e-6, integrator=native_surface_bdf)
+rest = solve_particle_diffusion(particle, (500.0, 750.0);
+    initial_concentration=pulse.u[end], integrator=native_surface_bdf)
+particle_diffusion_properties(particle, rest.u[end])
+~~~
+
+The two intervals share shell-average concentrations. The surface
+concentration is reconstructed using each interval's imposed flux. Evaluate
+relaxation after the switch and check radial resolution near the interruption.
+This single-particle model supplies solid diffusion for a DFN/P2D model.
+Electrolyte transport, electrode potentials, and interfacial kinetics require
+their own equations.
