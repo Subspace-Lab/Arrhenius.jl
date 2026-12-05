@@ -22,6 +22,7 @@ makedocs(
             "design_rationale.md",
         ],
         "reactors.md",
+        "hydrogen_cells.md",
         "Flames" => ["flames.md", "solver_options.md", "counterflow_continuation.md"],
         "examples.md",
         "validation.md",
