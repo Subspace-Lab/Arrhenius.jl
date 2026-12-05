@@ -17,14 +17,15 @@ Transport sidecars are optional for chemistry but should be regenerated after ch
 `reduce_reactions` writes a separate, smaller reaction list after checking a caller-defined observable at each operating point. This example uses the final water mass fraction from an isothermal batch reactor. Run it from the repository root with the optional [reactor example environment](reactors.md).
 
 ```julia
-using Arrhenius, SciMLBase, OrdinaryDiffEqBDF
+using Arrhenius
+import SciMLBase, OrdinaryDiffEqBDF
 
 function trial_bdf(problem; kwargs...)
-    f = ODEFunction(problem.f; jac=problem.jac, tgrad=problem.tgrad)
-    ode = ODEProblem(f, problem.u0, problem.tspan, problem.p)
+    f = SciMLBase.ODEFunction(problem.f; jac=problem.jac, tgrad=problem.tgrad)
+    ode = SciMLBase.ODEProblem(f, problem.u0, problem.tspan, problem.p)
     outside_domain(u, p, t) = !all(isfinite, u) || u[end] <= 0 ||
         minimum(view(u, 1:length(u)-1)) < -1e-13
-    return solve(ode, QNDF(); isoutofdomain=outside_domain, kwargs...)
+    return SciMLBase.solve(ode, OrdinaryDiffEqBDF.QNDF(); isoutofdomain=outside_domain, kwargs...)
 end
 
 points = [(temperature=1100.0, time=0.002), (temperature=1400.0, time=0.001)]
@@ -34,7 +35,7 @@ function water_mass_fraction(gas, point)
         constraint=:constant_volume, energy=:isothermal)
     solution = solve_reactor(reactor, (0.0, point.time); integrator=trial_bdf,
         reltol=1e-10, abstol=1e-15, save_everystep=false)
-    successful_retcode(solution) || return nothing
+    SciMLBase.successful_retcode(solution) || return nothing
     return reactor_properties(reactor, solution.u[end]).mass_fractions[species_index(gas, "H2O")]
 end
 
