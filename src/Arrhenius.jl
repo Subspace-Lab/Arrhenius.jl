@@ -54,6 +54,7 @@ include("SignedEquilibrium.jl")
         include("PlasmaIO.jl")
         include("PlasmaRateIO.jl")
         include("PlasmaThermochemistry.jl")
+        include("FixedVolumePlasmaEnergyReactor.jl")
         include("PlasmaEnergyReactor.jl")
 
         export EEDFModel, EEDFState, TwoTermOptions, EEDFResult, read_eedf_model, solve_eedf
@@ -75,6 +76,8 @@ include("SignedEquilibrium.jl")
         _eedf_simpson, _integral_pq, _sg_coefficients, _add_collision_pq!, _eedf_norm,
         _plasma_import, _plasma_species, _EEDF_BOLTZMANN, _assemble_operator!, _maxwellian,
         _plasma_chebyshev_rate
+    using .Plasma: FixedVolumePlasmaEnergyReactor
+    export FixedVolumePlasmaEnergyReactor
     export EEDFModel, EEDFState, TwoTermOptions, EEDFResult, read_eedf_model, solve_eedf
     export PlasmaMechanism, PlasmaState, PlasmaReactor, PlasmaRHS
     export plasma_properties, plasma_rates, set_plasma_state!, set_mean_electron_energy!
