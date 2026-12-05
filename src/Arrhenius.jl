@@ -14,6 +14,7 @@ module Arrhenius
     include("GasMechanismAudit.jl")
     export audit_mechanism, refit_nasa7_continuity, refit_nasa7_common_tmid, refit_plog_to_chebyshev
     include("Solution.jl")
+    include("GasMechanismReduction.jl")
     include("Magic.jl")
     include("Thermo.jl")
     include("Kinetics.jl")
