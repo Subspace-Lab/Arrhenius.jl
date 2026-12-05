@@ -87,6 +87,7 @@ include("SignedEquilibrium.jl")
         @eval const $(name) = Plasma.$(name)
     end
     include("SurfaceFlowReactors.jl")
+    include("RotatingDiskTransport.jl")
     include("PureWater.jl")
     include("CriticalProperties.jl")
     include("RealGasThermo.jl")
