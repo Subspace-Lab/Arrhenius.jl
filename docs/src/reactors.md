@@ -21,6 +21,38 @@ println((temperature_K=final.temperature, pressure_Pa=final.pressure))
 
 reactor_properties reports thermodynamic state and conserved quantities so callers can inspect integration drift. Arrhenius.jl does not select a mandatory integrator. See the [reactor examples](examples.md#reactors).
 
+## Prescribed-burn cylinder with two zones
+
+[`PrescribedBurnTwoZone`](@ref) follows the closed part of a cylinder stroke.
+The caller supplies the cylinder volume and its derivative, the rate of
+transfer from unburned to burned gas, and the heat released per kilogram
+transferred. The two zones share pressure and constant gas properties. The
+remaining unburned gas follows an isentrope, while the total internal
+energy changes with heat release and piston work. The burn schedule is an
+input, so the model resolves its thermodynamic response.
+
+Use the `example/reactors` environment from the repository root.
+
+~~~julia
+using Arrhenius
+include("example/reactors/network_solver.jl")
+
+stroke(t) = (35e-6 + 1.75e-3*t, 1.75e-3)
+cylinder = PrescribedBurnTwoZone(mass=0.14e-3, gas_constant=287.05,
+    gamma=1.4, temperature=700.0, heat_release=1.1e6, volume=stroke,
+    burn_rate=225.0)
+solution = solve_two_zone_burn(cylinder, (0.0, 0.004);
+    integrator=native_network_bdf, reltol=1e-9, abstol=1e-11)
+report = two_zone_burn_diagnostics(cylinder, solution.u[end], solution.t[end])
+println((pressure_Pa=report.pressure, energy_residual_J=report.energy_residual))
+~~~
+
+This example ends at a burned fraction of 0.9. Positive work is energy
+delivered by the cylinder during expansion. Use the reported energy residual
+to check that the integrated work, heat input and change in internal energy
+agree. The volume callback's second value must be the time derivative of its
+first value. Each zone reports `temperature=nothing` while it is absent.
+
 ## Closed constant-volume internal-energy state
 
 `InternalEnergyReactor` is an opt-in closed, rigid, adiabatic ideal-gas model.
