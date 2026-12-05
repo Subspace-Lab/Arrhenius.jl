@@ -95,6 +95,12 @@ function tab_deformation(drop::TABDroplet, time::Real)
             deformation_rate=(forcing * rate) * drop.natural_frequency)
 end
 
+function _tab_elapsed_time(drop, τ)
+    onset = τ / drop.natural_frequency
+    isfinite(onset) && onset > 0 || throw(OverflowError("TAB onset is outside the elapsed time range"))
+    return onset
+end
+
 """
     tab_breakup_time(drop::TABDroplet)
 
@@ -105,15 +111,24 @@ prescribed slip. Fragmentation and parcel transport are separate models.
 """
 function tab_breakup_time(drop::TABDroplet)
     ζ = drop.damping_ratio
-    peak = ζ < 1 ? π / sqrt((1 - ζ) * (1 + ζ)) : Inf
-    overshoot = ζ < 1 ? exp(-ζ * peak) : 0.0
     weber = drop.weber_number
-    weber > 24 / (1 + overshoot) || return nothing
+    if ζ < 1
+        β = sqrt((1 - ζ) * (1 + ζ))
+        peak = π / β
+        # With a unit steady deformation the crossing is the first zero of
+        # the oscillating tail, even when its amplitude is below roundoff.
+        weber == 24 && return _tab_elapsed_time(drop, (π - atan(β, ζ)) / β)
+        weber * exp(-ζ * peak) > 24 - weber || return nothing
+    else
+        peak = Inf
+        weber > 24 || return nothing
+    end
 
     forcing = weber / 24
+    relative_offset = (weber - 24) / weber
     function at_or_above_onset(τ)
         step, _, remaining = _tab_step(τ, ζ)
-        return forcing < 2 ? forcing - 1 >= forcing * remaining : forcing * step >= 1
+        return forcing < 2 ? relative_offset >= remaining : forcing * step >= 1
     end
 
     # The first rising interval ends at the first peak when underdamped.
@@ -127,9 +142,7 @@ function tab_breakup_time(drop::TABDroplet)
     while true
         middle = lower + (upper - lower) / 2
         if !(lower < middle < upper)
-            onset = upper / drop.natural_frequency
-            isfinite(onset) || throw(OverflowError("TAB onset exceeds the elapsed time range"))
-            return onset
+            return _tab_elapsed_time(drop, upper)
         end
         if at_or_above_onset(middle)
             upper = middle

@@ -55,6 +55,13 @@ using Test
         near_critical = critical_drop(; liquid_viscosity=viscosity)
         @test tab_deformation(near_critical, 2).deformation ≈ 1 - 3exp(-2)
     end
+    for viscosity in (0.39999, prevfloat(0.4))
+        underdamped = critical_drop(; liquid_viscosity=viscosity)
+        ζ = underdamped.damping_ratio
+        @test ζ < 1
+        @test tab_breakup_time(underdamped) ≈ (π - acos(ζ)) /
+            sqrt((1 - ζ) * (1 + ζ)) rtol=1e-12
+    end
     late_crossing = critical_drop(; gas_density=nextfloat(1.5))
     late_onset = tab_breakup_time(late_crossing)
     @test late_onset > 35
