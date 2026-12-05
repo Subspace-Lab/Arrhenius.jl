@@ -53,6 +53,57 @@ to check that the integrated work, heat input and change in internal energy
 agree. The volume callback's second value must be the time derivative of its
 first value. Each zone reports `temperature=nothing` while it is absent.
 
+## Spherical flame before wall contact
+
+[`SphericalFlameTwoZone`](@ref) extends the same balances to a front whose
+burn rate depends on the cylinder state. Ignition converts a finite
+fraction of the trapped charge and deposits the seed's chemical heat
+plus the specified net gas spark energy at fixed volume. The initial
+pressure and thermal state are recovered from that joint energy input.
+The front radius comes from the burned-zone volume. The burn rate is
+that sphere's area times the unburned density and the supplied
+fresh-gas-relative burning speed.
+
+~~~julia
+using Arrhenius
+include("example/reactors/network_solver.jl")
+
+function expanding_stroke(t)
+    a = 1 + 20t
+    return (35e-6*a^3, 3*20*35e-6*a^2)
+end
+cylinder = SphericalFlameTwoZone(mass=0.14e-3, gas_constant=287.05,
+    gamma=1.4, temperature=700.0, heat_release=0.0, volume=expanding_stroke,
+    seed_fraction=0.000403919055, spark_energy=0.004, burning_speed=0.6,
+    wall_distance=4.2e-3)
+solution = solve_two_zone_burn(cylinder, (0.0, 0.006);
+    integrator=native_network_bdf, reltol=1e-9, abstol=1e-11)
+report = two_zone_burn_diagnostics(cylinder, solution.u[end], solution.t[end])
+println((contact_time_s=solution.t[end], front_radius_m=report.front_radius,
+         energy_residual_J=report.energy_residual))
+~~~
+
+This manufactured moving-volume example reaches the wall near 4.050 ms.
+The optional QNDF adapter terminates at a closing zero of the problem's
+`wall_clearance(u, p, t)`. A custom integrator must apply the same
+stopping condition. With a moving wall-distance callback, use steps
+that resolve gap changes. A grazing contact without a sign change may
+require separate localization. The nearest-wall distance follows from
+the ignition location and clearance geometry supplied by the caller.
+
+A burning-speed callback receives the current unburned temperature in
+kelvin and common pressure in pascals. It must also accept the solver's
+differentiation number type when using automatic differentiation. A
+converged [`FreeFlame`](@ref) provides a planar, fresh-gas-relative speed
+for its inlet state and premixed composition. Use precomputed speeds
+within their temperature, pressure and composition range. Engine
+predictions also require suitable mixture thermochemistry, an ignition
+kernel model or measured seed, and stretch and turbulence corrections
+when relevant.
+
+Run the analytical contact and native planar-speed handoff checks with
+`julia --project=example/reactors test/spherical_flame_two_zone_qndf.jl`.
+
 ## Closed constant-volume internal-energy state
 
 `InternalEnergyReactor` is an opt-in closed, rigid, adiabatic ideal-gas model.

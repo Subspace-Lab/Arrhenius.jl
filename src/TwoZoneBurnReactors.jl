@@ -81,6 +81,22 @@ function _two_zone_isoutofdomain(u)
            eta < 0 || (x <= 0 && eta > 0)
 end
 
+function _two_zone_span(model, tspan)
+    length(tspan) == 2 && all(isfinite, tspan) && model.start_time <= tspan[1] < tspan[2] ||
+        throw(ArgumentError("finite increasing tspan at or after the cylinder start required"))
+    return (float(tspan[1]), float(tspan[2]))
+end
+
+function _two_zone_derivatives!(du, burn_rate, heat_scale, gamma, volume_ratio, pressure, volume_rate)
+    du[1] = burn_rate
+    du[2] = heat_scale*volume_ratio^(gamma-1)*burn_rate
+    du[3] = pressure*volume_rate
+    return nothing
+end
+
+_two_zone_heat_scale(model) =
+    (model.gamma-1)*model.heat_release/(model.gas_constant*model.temperature)
+
 """
     two_zone_burn_problem(model, tspan; initial_state=nothing)
 
@@ -91,8 +107,7 @@ previous final state, its absolute end time and the same model to preserve
 the reference isentrope and work history.
 """
 function two_zone_burn_problem(model::PrescribedBurnTwoZone, tspan; initial_state=nothing)
-    length(tspan) == 2 && all(isfinite, tspan) && model.start_time <= tspan[1] < tspan[2] ||
-        throw(ArgumentError("finite increasing tspan at or after the cylinder start required"))
+    times = _two_zone_span(model, tspan)
     if isnothing(initial_state)
         tspan[1] == model.start_time ||
             throw(ArgumentError("restart requires the earlier final state"))
@@ -100,7 +115,7 @@ function two_zone_burn_problem(model::PrescribedBurnTwoZone, tspan; initial_stat
     end
     _two_zone_isoutofdomain(initial_state) && throw(ArgumentError("invalid two-zone cylinder state"))
     gamma = model.gamma
-    heat_scale = (gamma-1)*model.heat_release/(model.gas_constant*model.temperature)
+    heat_scale = _two_zone_heat_scale(model)
 
     function rhs(du, u, p, t)
         volume, volume_rate = _two_zone_volume_at(model.volume, t)
@@ -108,10 +123,9 @@ function two_zone_burn_problem(model::PrescribedBurnTwoZone, tspan; initial_stat
         isfinite(burn_rate) && burn_rate >= 0 ||
             throw(DomainError(burn_rate, "finite nonnegative burn rate required"))
         volume_ratio = volume/model.initial_volume
-        du[1] = burn_rate
-        du[2] = heat_scale*volume_ratio^(gamma-1)*burn_rate
-        du[3] = model.initial_pressure*volume_ratio^(-gamma)*(1+u[2])*volume_rate
-        return nothing
+        pressure = model.initial_pressure*volume_ratio^(-gamma)*(1+u[2])
+        return _two_zone_derivatives!(du, burn_rate, heat_scale, gamma, volume_ratio,
+                                      pressure, volume_rate)
     end
     function jacobian(J, u, p, t)
         volume, volume_rate = _two_zone_volume_at(model.volume, t)
@@ -120,19 +134,21 @@ function two_zone_burn_problem(model::PrescribedBurnTwoZone, tspan; initial_stat
         return nothing
     end
     return (f=rhs, jac=jacobian, tgrad=nothing, u0=collect(Float64, initial_state),
-            tspan=(float(tspan[1]),float(tspan[2])), p=nothing,
+            tspan=times, p=nothing,
             isoutofdomain=(u,p,t) -> _two_zone_isoutofdomain(u))
 end
 
-"""
-    solve_two_zone_burn(model, tspan; integrator, initial_state=nothing, kwargs...)
-
-Integrate the prescribed burn with the caller's `integrator(problem; kwargs...)`
-and return its solution unchanged.
-"""
-function solve_two_zone_burn(model::PrescribedBurnTwoZone, tspan; integrator,
-                             initial_state=nothing, kwargs...)
-    return integrator(two_zone_burn_problem(model, tspan; initial_state); kwargs...)
+function _two_zone_thermal_state(model, eta, volume)
+    gamma = model.gamma
+    log_pressure_ratio = log1p(eta) - gamma*log(volume/model.initial_volume)
+    pressure = model.initial_pressure*exp(log_pressure_ratio)
+    unburned_temperature = model.temperature*exp((gamma-1)/gamma*log_pressure_ratio)
+    isfinite(pressure) && pressure > 0 && isfinite(unburned_temperature) && unburned_temperature > 0 ||
+        throw(DomainError((pressure, unburned_temperature), "positive finite pressure and temperature required"))
+    # Subtraction from the cylinder volume would lose a trace burned zone.
+    thermal_log = log1p(eta)/gamma
+    return (; pressure, unburned_temperature, excess=expm1(thermal_log),
+            volume_scale=volume/exp(thermal_log))
 end
 
 """
@@ -151,16 +167,7 @@ function two_zone_burn_diagnostics(model::PrescribedBurnTwoZone, u, t=model.star
     x = clamp(u[1], 0, 1)
     eta, work_output = u[2], u[3]
     gamma = model.gamma
-    log_pressure_ratio = log1p(eta) - gamma*log(volume/model.initial_volume)
-    pressure = model.initial_pressure*exp(log_pressure_ratio)
-    unburned_temperature = model.temperature*exp((gamma-1)/gamma*log_pressure_ratio)
-    isfinite(pressure) && pressure > 0 && isfinite(unburned_temperature) && unburned_temperature > 0 ||
-        throw(DomainError((pressure, unburned_temperature), "positive finite pressure and temperature required"))
-    # Directly subtracting the unburned volume from the cylinder volume
-    # loses the newly burned zone when x and eta are below machine precision.
-    thermal_log = log1p(eta)/gamma
-    excess = expm1(thermal_log)
-    volume_scale = volume/exp(thermal_log)
+    pressure, unburned_temperature, excess, volume_scale = _two_zone_thermal_state(model, eta, volume)
     cv = model.gas_constant/(gamma-1)
     burned_mass = model.mass*x
     unburned_mass = model.mass*(1-x)
@@ -185,5 +192,171 @@ function two_zone_burn_diagnostics(model::PrescribedBurnTwoZone, u, t=model.star
              energy_residual=(internal_energy-initial_energy)+work_output-heat_input)
 end
 
-export PrescribedBurnTwoZone, two_zone_burn_state, two_zone_burn_problem
+"""
+    SphericalFlameTwoZone(; mass, gas_constant, gamma, temperature, heat_release,
+                            volume, seed_fraction, spark_energy, burning_speed,
+                            wall_distance, start_time=0.0)
+
+A closed common-pressure cylinder with a finite ignition seed and an
+unconfined spherical premixed front. Use the same trapped charge, volume
+and constant-property inputs as [`PrescribedBurnTwoZone`](@ref), evaluated
+immediately before ignition at `start_time`. Ignition converts
+`seed_fraction` of the trapped mass at fixed volume. Its chemical heat and
+the additional net spark energy deposited in the gas (`spark_energy`, J)
+are deposited once. The initial state represents the mechanically relaxed
+gas immediately after that impulse.
+
+Supply a nonnegative fresh-gas-relative `burning_speed` in m/s, as a
+constant or a function `(T_unburned, pressure)` in K and Pa. The burned mass
+rate is the fresh gas density times this speed and the spherical area
+recovered from the actual burned volume. Supply the nearest-wall
+`wall_distance` from the ignition site in m, as a constant or a continuous
+function of absolute time in s. It must be positive and smaller than
+the radius of a sphere of cylinder volume. Use a terminating
+wall-clearance event with the integrator.
+
+This early-flame model assumes a mechanically relaxed kernel and uniform
+zones. Ignition viability, stretch, turbulence, quench and the shape of a
+front after wall contact require additional models.
+"""
+struct SphericalFlameTwoZone{C<:PrescribedBurnTwoZone,S,D}
+    cylinder::C
+    seed_fraction::Float64
+    spark_energy::Float64
+    burning_speed::S
+    wall_distance::D
+end
+
+function SphericalFlameTwoZone(; mass, gas_constant, gamma, temperature, heat_release,
+                                volume, seed_fraction, spark_energy, burning_speed,
+                                wall_distance, start_time=0.0)
+    cylinder = PrescribedBurnTwoZone(; mass, gas_constant, gamma, temperature, heat_release,
+                                     volume, burn_rate=0.0, start_time)
+    seed, spark = Float64(seed_fraction), Float64(spark_energy)
+    isfinite(seed) && 0 < seed < 1 || throw(ArgumentError("seed_fraction must be in (0, 1)"))
+    isfinite(spark) && spark >= 0 || throw(ArgumentError("finite nonnegative spark_energy required"))
+    burning_speed isa Real && _spherical_burning_speed(burning_speed, temperature, cylinder.initial_pressure)
+    model = SphericalFlameTwoZone(cylinder, seed, spark, burning_speed, wall_distance)
+    state = two_zone_burn_state(model)
+    _two_zone_isoutofdomain(state) && throw(ArgumentError("invalid post-ignition cylinder state"))
+    _spherical_flame_clearance(model, state, cylinder.start_time) > 0 ||
+        throw(ArgumentError("ignition seed must lie strictly inside the nearest wall"))
+    return model
+end
+
+function two_zone_burn_state(model::SphericalFlameTwoZone)
+    cylinder = model.cylinder
+    seed_eta = _two_zone_heat_scale(cylinder)*model.seed_fraction
+    spark_eta = (cylinder.gamma-1)*model.spark_energy/(cylinder.initial_pressure*cylinder.initial_volume)
+    return [model.seed_fraction, seed_eta+spark_eta, 0.0]
+end
+
+_spherical_value(value::Real, args...) = value
+_spherical_value(callback, args...) = callback(args...)
+
+function _spherical_burning_speed(speed, temperature, pressure)
+    value = _spherical_value(speed, temperature, pressure)
+    value isa Real && isfinite(value) && value >= 0 ||
+        throw(DomainError(value, "finite nonnegative fresh-gas-relative speed required"))
+    return value
+end
+
+_sphere_radius(volume) = cbrt(volume/(4π/3))
+
+function _spherical_front_radius(x, thermal)
+    radius = _sphere_radius(thermal.volume_scale*(x+thermal.excess))
+    radius > 0 && isfinite(radius) ||
+        throw(DomainError(radius, "positive finite flame radius required"))
+    return radius
+end
+
+function _spherical_wall_clearance(model, radius, volume, t)
+    distance = _spherical_value(model.wall_distance, t)
+    distance isa Real && isfinite(distance) && 0 < distance < _sphere_radius(volume) ||
+        throw(DomainError(distance, "wall distance must be positive and below the cylinder-equivalent radius"))
+    return distance-radius
+end
+
+function _spherical_flame_clearance(model, u, t)
+    cylinder = model.cylinder
+    volume, _ = _two_zone_volume_at(cylinder.volume, t)
+    thermal = _two_zone_thermal_state(cylinder, u[2], volume)
+    return _spherical_wall_clearance(model, _spherical_front_radius(u[1], thermal), volume, t)
+end
+
+"""
+    two_zone_burn_problem(model::SphericalFlameTwoZone, tspan; initial_state=nothing)
+
+Prepare the spherical front ODE from the post-ignition state or a checkpoint
+strictly before wall contact. The returned `wall_clearance(u, p, t)` is
+positive before contact, zero at contact and negative beyond. The caller's
+integrator must terminate at its first zero and choose time steps that
+resolve any motion in `wall_distance`. Trial evaluations can straddle the
+event. The reactor does not prescribe a post-contact continuation.
+"""
+function two_zone_burn_problem(model::SphericalFlameTwoZone, tspan; initial_state=nothing)
+    cylinder = model.cylinder
+    times = _two_zone_span(cylinder, tspan)
+    ignition = two_zone_burn_state(model)
+    if times[1] == cylinder.start_time
+        isnothing(initial_state) || initial_state == ignition ||
+            throw(ArgumentError("the start state must match the post-ignition state"))
+        initial_state = ignition
+    elseif isnothing(initial_state)
+        throw(ArgumentError("restart requires the earlier final state"))
+    end
+    _two_zone_isoutofdomain(initial_state) && throw(ArgumentError("invalid two-zone cylinder state"))
+    ignition[1] <= initial_state[1] < 1 && initial_state[2] >= ignition[2] ||
+        throw(ArgumentError("restart state must follow the ignition seed and precede full burn"))
+    wall_clearance(u, p, t) = _spherical_flame_clearance(model, u, t)
+    wall_clearance(initial_state, nothing, times[1]) > 0 ||
+        throw(ArgumentError("start or restart must precede wall contact"))
+    heat_scale = _two_zone_heat_scale(cylinder)
+
+    function rhs(du, u, p, t)
+        volume, volume_rate = _two_zone_volume_at(cylinder.volume, t)
+        thermal = _two_zone_thermal_state(cylinder, u[2], volume)
+        radius = _spherical_front_radius(u[1], thermal)
+        speed = _spherical_burning_speed(model.burning_speed, thermal.unburned_temperature,
+                                        thermal.pressure)
+        # rho_u/m = 1/volume_scale on the unburned isentrope.
+        burn_rate = (4π*radius^2/thermal.volume_scale)*speed
+        isfinite(burn_rate) || throw(DomainError(burn_rate, "finite burned fraction rate required"))
+        return _two_zone_derivatives!(du, burn_rate, heat_scale, cylinder.gamma,
+                                      volume/cylinder.initial_volume, thermal.pressure, volume_rate)
+    end
+    return (f=rhs, jac=nothing, tgrad=nothing, u0=collect(Float64, initial_state),
+            tspan=times, p=nothing, isoutofdomain=(u,p,t) -> _two_zone_isoutofdomain(u),
+            wall_clearance=wall_clearance)
+end
+
+"""
+    solve_two_zone_burn(model, tspan; integrator, initial_state=nothing, kwargs...)
+
+Integrate with the caller's `integrator(problem; kwargs...)` and return its
+solution. For a spherical front, the integrator must honor the
+wall-clearance stopping condition.
+"""
+function solve_two_zone_burn(model::Union{PrescribedBurnTwoZone,SphericalFlameTwoZone}, tspan; integrator,
+                             initial_state=nothing, kwargs...)
+    return integrator(two_zone_burn_problem(model, tspan; initial_state); kwargs...)
+end
+
+"""
+    two_zone_burn_diagnostics(model::SphericalFlameTwoZone, u, t)
+
+Report both zone balances, the front radius and remaining wall clearance in m.
+`heat_input` includes `chemical_heat_input` and the one-time `spark_energy`.
+"""
+function two_zone_burn_diagnostics(model::SphericalFlameTwoZone, u, t=model.cylinder.start_time)
+    report = two_zone_burn_diagnostics(model.cylinder, u, t)
+    front_radius = _sphere_radius(report.burned.volume)
+    clearance = _spherical_wall_clearance(model, front_radius, report.volume, t)
+    return (; report..., front_radius, wall_clearance=clearance,
+            chemical_heat_input=report.heat_input, spark_energy=model.spark_energy,
+            heat_input=report.heat_input+model.spark_energy,
+            energy_residual=report.energy_residual-model.spark_energy)
+end
+
+export PrescribedBurnTwoZone, SphericalFlameTwoZone, two_zone_burn_state, two_zone_burn_problem
 export solve_two_zone_burn, two_zone_burn_diagnostics
