@@ -122,8 +122,8 @@ function _fixed_volume_gas_temperature!(rhs::_FixedVolumePlasmaEnergyRHS, target
         energy, cv = _fixed_volume_heavy_energy!(rhs.thermo_workspace, r.mechanism, r.species_amounts, T)
         residual = energy-target
         correction = residual/cv
-        # Require an energy residual as well as a small bracket. A fit
-        # discontinuity can produce a narrow sign-changing bracket with no root.
+        # A narrow sign-changing bracket alone can indicate a fit jump.
+        # Require a sufficiently small energy residual before returning.
         energy_tolerance = 2.0^-47 * max(abs(target), abs(energy), cv*T)
         abs(residual) <= energy_tolerance && return T, cv
         hi-lo <= 2.0^-47*lo && break
