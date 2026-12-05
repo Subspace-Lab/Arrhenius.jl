@@ -4,8 +4,11 @@
 
 An isothermal, constant-area, frictionless ideal-gas plug-flow reactor. Surface
 coverages satisfy stationary algebraic equations at every axial position.
-`surface_area_per_length` is catalyst area per axial metre, in m²/m. Persistent
-bulk phases are not supported here: total gas mass flux remains constant.
+`surface_area_per_length` is catalyst area per axial metre, in m²/m.
+With a bulk phase, the axial state includes gas mass flux to account for
+exchange between gas and solid. The reactor uses fixed geometry and
+unit-activity bulk species. With zero net axial momentum transfer at the
+wall, pressure plus the gas momentum flux is conserved.
 """
 struct SurfaceFlowReactor{G}
     surface::SurfaceMechanism
@@ -22,12 +25,16 @@ end
 function SurfaceFlowReactor(surface::SurfaceMechanism; temperature,pressure=one_atm,
         mole_fractions,area,mass_flow_rate,surface_area_per_length,
         gas=CreateSolution(surface.gas_file))
-    isempty(surface.bulk_molar_volumes) || throw(ArgumentError("flow model requires no bulk mass exchange"))
+    n_surface_gas = surface.n_surface+surface.n_gas
+    length(surface.bulk_molar_volumes) == length(surface.species_names)-n_surface_gas ||
+        throw(ArgumentError("one molar volume per bulk species required"))
+    all(volume -> isfinite(volume) && volume > 0, surface.bulk_molar_volumes) ||
+        throw(ArgumentError("positive finite bulk molar volumes required"))
     all(x->isfinite(x) && x>0,(temperature,pressure,area,mass_flow_rate,surface_area_per_length)) ||
         throw(ArgumentError("positive finite flow parameters required"))
-    names = surface.species_names[surface.n_surface+1:surface.n_surface+surface.n_gas]
+    names = surface.species_names[surface.n_surface+1:n_surface_gas]
     gas.species_names == names || throw(ArgumentError("companion gas species order required"))
-    isapprox(gas.MW,surface.molecular_weights[surface.n_surface+1:end];rtol=1e-12) ||
+    isapprox(gas.MW,surface.molecular_weights[surface.n_surface+1:n_surface_gas];rtol=1e-12) ||
         throw(ArgumentError("companion gas molecular weights required"))
     inlet = IdealGasReactor(gas;temperature,pressure,mole_fractions,energy=:isothermal)
     G = mass_flow_rate/area
@@ -38,16 +45,25 @@ function SurfaceFlowReactor(surface::SurfaceMechanism; temperature,pressure=one_
         Float64.(inlet.mass_fractions),Float64(G),Float64(momentum))
 end
 
-"Recover the subsonic pressure, density, and speed from conserved momentum and mass flux."
-function surface_flow_properties(flow::SurfaceFlowReactor,Y)
+_surface_flow_has_bulk(flow::SurfaceFlowReactor) = !isempty(flow.surface.bulk_molar_volumes)
+
+"""
+    surface_flow_properties(flow, Y; mass_flux=flow.mass_flux)
+
+Recover the subsonic pressure, density, and speed from conserved momentum
+and local gas mass flux. The default mass flux is the inlet value.
+"""
+function surface_flow_properties(flow::SurfaceFlowReactor,Y;mass_flux=flow.mass_flux)
     length(Y) == flow.gas.n_species || throw(DimensionMismatch("flow gas composition"))
+    isfinite(mass_flux) && mass_flux > 0 ||
+        throw(DomainError(mass_flux,"positive finite gas mass flux required"))
     MW = 1/sum(Y./flow.gas.MW)
-    discriminant = flow.momentum_flux^2-4flow.mass_flux^2*R*flow.temperature/MW
+    discriminant = flow.momentum_flux^2-4mass_flux^2*R*flow.temperature/MW
     discriminant > 0 || throw(DomainError(discriminant,"flow reached the sonic limit"))
     P = (flow.momentum_flux+sqrt(discriminant))/2
     rho = P*MW/(R*flow.temperature)
-    return (pressure=P,density=rho,speed=flow.mass_flux/rho,
-            mass_flux=flow.mass_flux,momentum_flux=flow.momentum_flux,molecular_weight=MW)
+    return (pressure=P,density=rho,speed=mass_flux/rho,
+            mass_flux=mass_flux,momentum_flux=flow.momentum_flux,molecular_weight=MW)
 end
 
 struct SurfaceFlowRHS{F}
@@ -60,16 +76,18 @@ struct SurfaceFlowRHS{F}
     base::Vector{Float64}
 end
 function surface_flow_rhs(flow::SurfaceFlowReactor)
-    n = flow.gas.n_species+flow.surface.n_surface
+    n = flow.gas.n_species+flow.surface.n_surface+_surface_flow_has_bulk(flow)
     return SurfaceFlowRHS(flow,SurfaceWorkspace(flow.surface),ReactorWorkspace(flow.gas,Float64),
                          zeros(n),zeros(n),zeros(n),zeros(n))
 end
 function (rhs::SurfaceFlowRHS)(f,u,p,z)
     flow,m,w = rhs.flow,rhs.flow.surface,rhs.gas_workspace
     ng,ns = m.n_gas,m.n_surface
-    length(u) == length(f) == ng+ns || throw(DimensionMismatch("surface flow state"))
-    Y,theta = @view(u[1:ng]),@view(u[ng+1:end])
-    state = surface_flow_properties(flow,Y)
+    has_bulk = _surface_flow_has_bulk(flow)
+    length(u) == length(f) == ng+ns+has_bulk || throw(DimensionMismatch("surface flow state"))
+    Y,theta = @view(u[1:ng]),@view(u[ng+1:ng+ns])
+    mass_flux = has_bulk ? u[end] : flow.mass_flux
+    state = surface_flow_properties(flow,Y;mass_flux)
     inverseMW = sum(Y./flow.gas.MW)
     for k in 1:ng
         w.X[k] = Y[k]/(flow.gas.MW[k]*inverseMW)
@@ -92,14 +110,17 @@ function (rhs::SurfaceFlowRHS)(f,u,p,z)
         f[k] = flow.gas.MW[k]*(w.wdot[k]+ratio*rhs.surface_workspace.production_rates[ns+k])
         source_mass += f[k]
     end
-    # This correction vanishes on the stationary-surface constraint and preserves
-    # sum(Y) for the nonlinear solver's intermediate off-constraint states.
+    # Subtract Y times the net gas mass source when converting species fluxes to
+    # mass fractions. Without bulk exchange, the term vanishes at stationarity.
     for k in 1:ng
-        f[k] = (f[k]-Y[k]*source_mass)/flow.mass_flux
+        f[k] = (f[k]-Y[k]*source_mass)/mass_flux
     end
     f[ng+1] = sum(theta)-1
     for k in 2:ns
         f[ng+k] = rhs.surface_workspace.production_rates[k]
+    end
+    if has_bulk
+        f[end] = source_mass
     end
     return nothing
 end
@@ -109,11 +130,35 @@ function surface_flow_jacobian!(J,u,rhs::SurfaceFlowRHS,z=0.0)
     size(J) == (n,n) || throw(DimensionMismatch("surface flow Jacobian"))
     copyto!(rhs.trial,u)
     rhs(rhs.base,u,nothing,z)
+    flow = rhs.flow
+    has_bulk = _surface_flow_has_bulk(flow)
+    ng = flow.surface.n_gas
+    if has_bulk
+        inverse_MW = sum(@view(u[1:ng])./flow.gas.MW)
+        thermal = R*flow.temperature
+        sonic_mass_flux = flow.momentum_flux/(2sqrt(thermal*inverse_MW))
+        sonic_inverse_MW = (flow.momentum_flux/(2u[end]))^2/thermal
+    end
     for j in 1:n
         h = cbrt(eps(Float64))*max(abs(u[j]),1e-8)
+        if has_bulk && (j <= ng || j == n)
+            # Both gas composition and mass flux affect the subsonic branch.
+            # Use the existing three-point stencil in the available direction.
+            headroom = j == n ? sonic_mass_flux-u[j] :
+                (sonic_inverse_MW-inverse_MW)*flow.gas.MW[j]
+            if 2h >= headroom
+                if u[j] > 2h
+                    h = -h
+                else
+                    h = headroom/4
+                    u[j]+h > u[j] ||
+                        throw(DomainError(headroom,"insufficient subsonic margin for surface flow Jacobian"))
+                end
+            end
+        end
         rhs.trial[j] = u[j]+h
         rhs(rhs.plus,rhs.trial,nothing,z)
-        if u[j] > h
+        if h > 0 && u[j] > h
             rhs.trial[j] = u[j]-h
             rhs(rhs.minus,rhs.trial,nothing,z)
             for i in 1:n
@@ -214,23 +259,31 @@ end
 """
     surface_flow_problem(flow, length; initial_coverages)
 
-Return a constant-mass-matrix DAE in axial distance. The first gas-species rows
-are differential and the remaining coverage rows are algebraic. Supply
+Return a constant-mass-matrix DAE in axial distance. The gas-species rows
+are differential and the coverage rows are algebraic. Supply
 stationary inlet coverages, or use `solve_surface_flow` to initialize them.
+For mechanisms with bulk species, the final differential row integrates
+gas mass flux in kg/m²/s, after the coverage rows.
 """
 function surface_flow_problem(flow::SurfaceFlowReactor,length;initial_coverages)
     isfinite(length) && length>0 || throw(ArgumentError("positive finite bed length required"))
     theta = _surface_composition(flow.surface.species_names[1:flow.surface.n_surface],initial_coverages)
     rhs = surface_flow_rhs(flow)
     ng,ns = flow.surface.n_gas,flow.surface.n_surface
-    check = surface_flow_diagnostics(flow,vcat(flow.mass_fractions,theta))
+    has_bulk = _surface_flow_has_bulk(flow)
+    u0 = vcat(flow.mass_fractions,theta)
+    differential_rows = vcat(ones(ng),zeros(ns))
+    if has_bulk
+        push!(u0,flow.mass_flux)
+        push!(differential_rows,1.0)
+    end
+    check = surface_flow_diagnostics(flow,u0)
     check.stationary_relative_residual <= 1e-7 ||
         throw(ArgumentError("stationary inlet coverages required; use solve_surface_flow for initialization"))
     return (f=rhs,jac=(J,u,p,z)->surface_flow_jacobian!(J,u,rhs,z),
         tgrad=(du,u,p,z)->(fill!(du,0.0);nothing),
-        mass_matrix=Diagonal(vcat(ones(ng),zeros(ns))),
-        u0=vcat(flow.mass_fractions,theta),tspan=(0.0,Float64(length)),p=nothing,
-        isoutofdomain=(u,p,z)->any(x->!isfinite(x)||x < -1e-12,u))
+        mass_matrix=Diagonal(differential_rows),u0=u0,tspan=(0.0,Float64(length)),p=nothing,
+        isoutofdomain=(u,p,z)->any(x->!isfinite(x)||x < -1e-12,u) || (has_bulk && u[end] <= 0))
 end
 
 "Solve the stationary surface DAE with caller-owned native stiff integrators."
@@ -277,9 +330,11 @@ first reported state is the first reactor outlet at coordinate zero. Returns
 all gas mole/mass fractions, coverages, pressures, and dimensionless steady
 residuals. A damped Newton solve enforces fixed-pressure species and site
 balances; native stiff integration supplies a stable fallback initial guess.
+Use `solve_surface_flow` for mechanisms with bulk phases.
 """
 function surface_reactor_chain(flow::SurfaceFlowReactor,length;reactors=201,porosity=0.3,
         integrator,steady_tolerance=1e-9,max_time=100.0,kwargs...)
+    _surface_flow_has_bulk(flow) && throw(ArgumentError("surface reactor chain requires no bulk mass exchange"))
     reactors >= 2 && isfinite(length) && length>0 && 0<porosity<=1 ||
         throw(ArgumentError("invalid reactor-chain geometry"))
     gas,m = flow.gas,flow.surface
@@ -336,22 +391,35 @@ function surface_reactor_chain(flow::SurfaceFlowReactor,length;reactors=201,poro
         mass_flow_rate=flow.mass_flow_rate,species_mass_flux=flow.mass_flux.*ys)
 end
 
-"Mass, momentum, elemental fluxes, and stationary-surface residual at one axial state."
+"""
+    surface_flow_diagnostics(flow, u)
+
+Mass, momentum, elemental fluxes, and stationary-surface residual at one axial
+state. Mechanisms with bulk species also report signed `bulk_molar_flux` in
+kmol/m²/s, and `bulk_growth_rate` in m/s, both per unit reacting surface area.
+The order is given by `bulk_species_names`.
+"""
 function surface_flow_diagnostics(flow::SurfaceFlowReactor,u)
     ng,ns = flow.surface.n_gas,flow.surface.n_surface
-    length(u) == ng+ns || throw(DimensionMismatch("surface flow state"))
-    Y,theta = u[1:ng],u[ng+1:end]
-    state = surface_flow_properties(flow,Y)
+    has_bulk = _surface_flow_has_bulk(flow)
+    length(u) == ng+ns+has_bulk || throw(DimensionMismatch("surface flow state"))
+    Y,theta = u[1:ng],u[ng+1:ng+ns]
+    mass_flux = has_bulk ? u[end] : flow.mass_flux
+    state = surface_flow_properties(flow,Y;mass_flux)
     X = Y2X(flow.gas,Y)
     w = surface_rates!(SurfaceWorkspace(flow.surface),flow.surface,flow.temperature,
                       state.pressure,X,theta)
     gross = abs.(flow.surface.stoichiometry[1:ns,:])*(w.forward_rates+w.reverse_rates)
     stationary = maximum(abs,@view(w.production_rates[1:ns]))/max(maximum(gross),1e-300)
-    molar_flux = flow.mass_flux.*Y./flow.gas.MW
-    return (;state...,species_mass_flux=flow.mass_flux.*Y,species_molar_flux=molar_flux,
+    molar_flux = mass_flux.*Y./flow.gas.MW
+    result = (;state...,species_mass_flux=mass_flux.*Y,species_molar_flux=molar_flux,
         elemental_flux=flow.gas.ele_matrix*molar_flux,mass_fraction_sum=sum(Y),
         coverage_sum=sum(theta),stationary_relative_residual=stationary,
         coverage_rate=copy(w.coverage_rates))
+    has_bulk || return result
+    bulk_molar_flux = w.production_rates[ng+ns+1:end]
+    return (;result...,bulk_species_names=flow.surface.species_names[ng+ns+1:end],bulk_molar_flux,
+        bulk_growth_rate=bulk_molar_flux.*flow.surface.bulk_molar_volumes)
 end
 
 export SurfaceFlowReactor, SurfaceFlowRHS, surface_flow_properties, surface_flow_rhs
