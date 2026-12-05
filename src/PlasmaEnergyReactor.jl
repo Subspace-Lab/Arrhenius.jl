@@ -131,8 +131,8 @@ function _plasma_hp_temperature!(w,m,target,Y,Te,guess;rtol=1e-13,maxiter=500)
     throw(ErrorException("plasma HP inversion did not converge in $maxiter iterations"))
 end
 
-function _plasma_energy_state!(rhs::PlasmaEnergyRHS,u)
-    r,m,w=rhs.reactor,rhs.reactor.mechanism,rhs.workspace
+function _plasma_energy_state!(w,r::PlasmaEnergyReactor,u,guess)
+    m=r.mechanism
     length(u)==m.n_species+2 || throw(DimensionMismatch("energy-plasma state must contain mass, total enthalpy, and all species"))
     mass=u[1]
     isfinite(mass) && mass>0 || throw(DomainError(mass,"positive finite reactor mass required"))
@@ -140,8 +140,7 @@ function _plasma_energy_state!(rhs::PlasmaEnergyRHS,u)
     isfinite(H) || throw(DomainError(H,"finite total enthalpy required"))
     Y=@view u[3:end]
     all(isfinite,Y) || throw(DomainError(Y,"finite signed mass fractions required"))
-    T=_plasma_hp_temperature!(w,m,H/mass,Y,r.electron_temperature,rhs.last_temperature)
-    rhs.last_temperature=T
+    T=_plasma_hp_temperature!(w,m,H/mass,Y,r.electron_temperature,guess)
     inverse_mw=zero(T)
     denominator=zero(T)
     @inbounds for k in eachindex(Y)
@@ -156,6 +155,12 @@ function _plasma_energy_state!(rhs::PlasmaEnergyRHS,u)
         w.X[k]=(Y[k]/m.MW[k])/inverse_mw
     end
     return T,rho,inverse_mw,Y
+end
+
+function _plasma_energy_state!(rhs::PlasmaEnergyRHS,u)
+    state=_plasma_energy_state!(rhs.workspace,rhs.reactor,u,rhs.last_temperature)
+    rhs.last_temperature=first(state)
+    return state
 end
 
 function (rhs::PlasmaEnergyRHS)(du,u,p,t)

@@ -55,11 +55,13 @@ include("SignedEquilibrium.jl")
         include("PlasmaRateIO.jl")
         include("PlasmaThermochemistry.jl")
         include("PlasmaEnergyReactor.jl")
+        include("PlasmaPower.jl")
 
         export EEDFModel, EEDFState, TwoTermOptions, EEDFResult, read_eedf_model, solve_eedf
         export PlasmaMechanism, PlasmaState, PlasmaReactor, PlasmaRHS
         export plasma_properties, plasma_rates, set_plasma_state!, set_mean_electron_energy!
         export set_reduced_electric_field!, update_eedf!, plasma_thermodynamics, set_plasma_enthalpy!
+        export set_absorbed_power_density!
         export PlasmaEnergyReactor, PlasmaEnergyRHS
         export SurfaceMechanism, SurfaceWorkspace, surface_rates!, surface_rates, surface_rhs
         export surface_problem, solve_surface, CoverageThermoModel, coverage_thermo!, coverage_thermo
@@ -69,7 +71,8 @@ include("SignedEquilibrium.jl")
     using .Plasma: EEDFModel, EEDFState, TwoTermOptions, EEDFResult, read_eedf_model, solve_eedf,
         PlasmaMechanism, PlasmaState, PlasmaReactor, PlasmaRHS, plasma_properties, plasma_rates,
         set_plasma_state!, set_mean_electron_energy!, set_reduced_electric_field!, update_eedf!,
-        plasma_thermodynamics, set_plasma_enthalpy!, PlasmaEnergyReactor, PlasmaEnergyRHS,
+        plasma_thermodynamics, set_plasma_enthalpy!, set_absorbed_power_density!,
+        PlasmaEnergyReactor, PlasmaEnergyRHS,
         ElectronCollisionKind, ElectronCollision, EffectiveCollision, ElasticCollision,
         ExcitationCollision, IonizationCollision, AttachmentCollision, EEDFWorkspace,
         _eedf_simpson, _integral_pq, _sg_coefficients, _add_collision_pq!, _eedf_norm,
@@ -79,6 +82,7 @@ include("SignedEquilibrium.jl")
     export PlasmaMechanism, PlasmaState, PlasmaReactor, PlasmaRHS
     export plasma_properties, plasma_rates, set_plasma_state!, set_mean_electron_energy!
     export set_reduced_electric_field!, update_eedf!, plasma_thermodynamics, set_plasma_enthalpy!
+    export set_absorbed_power_density!
     export PlasmaEnergyReactor, PlasmaEnergyRHS
     # Preserve the legacy Arrhenius.<name> bindings for every name formerly
     # defined by direct includes, including private plasma helper names.
