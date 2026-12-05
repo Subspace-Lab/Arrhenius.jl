@@ -25,6 +25,7 @@ module Arrhenius
 include("SignedEquilibrium.jl")
     include("IdealGasStates.jl")
     include("IdealGasMixing.jl")
+    include("HydrogenCells.jl")
     include("Reactors.jl")
     include("InternalEnergyReactors.jl")
     include("ReactorNetworks.jl")
