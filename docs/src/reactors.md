@@ -126,10 +126,11 @@ using Arrhenius
 include("example/reactors/surface_solver.jl")
 
 particle = SphericalParticleDiffusion(radius=5e-6, diffusivity=1e-14, shells=32)
+options = (integrator=native_surface_bdf, reltol=1e-9, abstol=1e-8)
 pulse = solve_particle_diffusion(particle, (0.0, 500.0);
-    initial_concentration=25000.0, surface_flux=2e-6, integrator=native_surface_bdf)
+    initial_concentration=25000.0, surface_flux=2e-6, options...)
 rest = solve_particle_diffusion(particle, (500.0, 750.0);
-    initial_concentration=pulse.u[end], integrator=native_surface_bdf)
+    initial_concentration=pulse.u[end], options...)
 particle_diffusion_properties(particle, rest.u[end])
 ~~~
 
