@@ -4,8 +4,7 @@
 
 Steady axial marching for a dilute species between a planar wall and the channel
 symmetry plane. The balance is `u(y) ∂c/∂x = D ∂²c/∂y²`, with fixed diffusivity
-in m²/s. The
-wall at `y=0` consumes the species at `wall_rate_coefficient * c_wall`, with
+in m²/s. The wall at `y=0` consumes the species at `wall_rate_coefficient * c_wall`, with
 coefficient in m/s. The symmetry plane at `y=half_gap` has zero transverse flux.
 `half_gap` and the uniform cell-center coordinates `cell_centers` are in metres.
 
@@ -70,9 +69,10 @@ end
 Return an in-place ODE problem in axial distance from the inlet to `axial_length`
 (m). The first states are transverse cell-average concentrations in mol/m³.
 Provide a uniform inlet scalar or one concentration per cell. The last state
-starts at zero and integrates the positive uptake flux into the wall, yielding
-mol/(m s) per metre of channel width. The callbacks follow the `reactor_problem`
-calling convention and include the exact state Jacobian.
+starts at zero and integrates uptake into the wall in mol/s per metre of
+channel width. The callbacks follow the `reactor_problem` calling convention
+and include the exact state Jacobian. Pass `isoutofdomain` to the integrator to
+reject negative or nonfinite states. The RHS accepts signed trial values.
 """
 function channel_wall_problem(channel::DiluteChannelWallTransport, axial_length::Real;
         inlet_concentration)
@@ -118,7 +118,8 @@ function channel_wall_problem(channel::DiluteChannelWallTransport, axial_length:
     end
 
     tgrad!(du, u, p, x) = (fill!(du, 0); nothing)
-    return (f=rhs!, jac=jacobian!, tgrad=tgrad!, u0, tspan=(0.0, endpoint), p=nothing)
+    isoutofdomain(u, p, x) = any(value -> !isfinite(value) || value < 0, u)
+    return (f=rhs!, jac=jacobian!, tgrad=tgrad!, u0, tspan=(0.0, endpoint), p=nothing, isoutofdomain)
 end
 
 """
@@ -136,8 +137,7 @@ end
     channel_wall_diagnostics(channel, u)
 
 Return the reconstructed wall concentration (mol/m³), local uptake flux
-(mol/(m² s)), axial species throughput and integrated wall uptake (mol/(m s),
-per metre of channel width). Positive uptake removes species from the gas. The
+(mol/(m²·s)), axial species throughput and integrated wall uptake (mol/(m·s)). Positive uptake removes species from the gas. The
 sum of axial throughput and integrated uptake is conserved along the channel.
 """
 function channel_wall_diagnostics(channel::DiluteChannelWallTransport, u)

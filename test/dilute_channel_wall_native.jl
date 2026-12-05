@@ -56,6 +56,18 @@ end
     matrix = zeros(5, 5)
     problem.jac(matrix, problem.u0, problem.p, 0.)
     @test derivative ≈ matrix * problem.u0 rtol=1e-14
+    @test !problem.isoutofdomain(zeros(5), problem.p, 0.)
+    trial = copy(problem.u0)
+    trial[1] = -1e-15
+    @test problem.isoutofdomain(trial, problem.p, 0.)
+    problem.f(derivative, trial, problem.p, 0.)
+    @test derivative[end] < 0
+    @test all(isfinite, derivative)
+    trial = copy(problem.u0)
+    trial[end] = -1e-15
+    @test problem.isoutofdomain(trial, problem.p, 0.)
+    trial[end] = Inf
+    @test problem.isoutofdomain(trial, problem.p, 0.)
     @test channel.cell_centers ≈ [0.00025, 0.00075, 0.00125, 0.00175] rtol=1e-14
     integrated = solve_channel_wall(channel, 0.08; inlet_concentration=0.01,
         integrator=integrate_linear_channel, expected_length=0.08)
