@@ -110,3 +110,40 @@ messages. Public property/RHS/Jacobian calls retain their existing exception typ
 This does not add recovery around exceptions thrown directly by an ODE RHS or
 Jacobian callback, or change any other reactor adapter. The physical `1e-7 J`
 criterion and the default temperature-coordinate limitation of #59 remain unchanged.
+
+## Closed constant-kernel coagulation
+
+`ConstantKernelCoagulation` evolves a homogeneous particle-size distribution on
+a discrete mass grid. Supply one number concentration in particles/m³ per
+resolved size. Bin `k` has mass `k * monomer_mass` in kg, and the constant
+collision kernel is in m³/s. For example, an initially monodisperse population
+with eight resolved sizes can be advanced using the optional reactor
+environment's `native_surface_bdf` adapter, which accepts the same ODE and
+domain callbacks.
+
+~~~julia
+using Arrhenius
+include("example/reactors/surface_solver.jl")
+
+population = ConstantKernelCoagulation([1e15; zeros(7)];
+    monomer_mass=2e-24, collision_kernel=4e-15)
+solution = solve_coagulation(population, (0.0, 2.0);
+    integrator=native_surface_bdf, reltol=1e-8,
+    abstol=[fill(1.0, 9); 1e-22])
+final = coagulation_diagnostics(population, solution.u[end])
+~~~
+
+The final two state entries store the number concentration and mass density
+of clusters larger than the last resolved size. When a resolved pair creates
+an overflow cluster, both its count and mass enter the corresponding moments.
+A collision of an overflow cluster with a resolved cluster adds mass to the
+overflow. Two overflow clusters merge and reduce the overflow count. Because
+mass only increases in each collision and every pair has the same kernel, these
+moments give the exact unresolved contribution to the resolved balance. Total
+mass is conserved by the equation, and the total number decreases with
+`dN/dt = -collision_kernel*N²/2`. Pass the whole state as `initial_state` to
+restart a trajectory.
+
+The example solves the discrete Smoluchowski coagulation equation. Particle
+inception, surface growth and oxidation, gas transport, and flame chemistry
+are outside this model's scope. [Smoluchowski's monodisperse solution, Eq. (24)](https://www.physik.uni-augsburg.de/theo1/hanggi/Koagulation_1917.pdf)
