@@ -42,7 +42,7 @@ include("SignedEquilibrium.jl")
             SurfaceWorkspace, surface_rates!, surface_rates, surface_rhs, surface_problem,
             solve_surface, CoverageThermoModel, coverage_thermo!, coverage_thermo,
             ReactorSurface, CatalyticNetwork, catalytic_state, catalytic_rhs, catalytic_problem,
-            solve_catalytic, catalytic_diagnostics
+            solve_catalytic, catalytic_diagnostics, catalytic_deposition
         import ..Arrhenius: reactor_state, reactor_rhs, reactor_jacobian!, reactor_problem,
             reactor_properties, solve_reactor, _ReversibleRatePlan, _nasa7_coefficients,
             _extended_thermo, _reactor_composition, _rate_factors!, _mass_action!, Reaction
@@ -64,7 +64,7 @@ include("SignedEquilibrium.jl")
         export SurfaceMechanism, SurfaceWorkspace, surface_rates!, surface_rates, surface_rhs
         export surface_problem, solve_surface, CoverageThermoModel, coverage_thermo!, coverage_thermo
         export ReactorSurface, CatalyticNetwork, catalytic_state, catalytic_rhs, catalytic_problem
-        export solve_catalytic, catalytic_diagnostics
+        export solve_catalytic, catalytic_diagnostics, catalytic_deposition
     end
     using .Plasma: EEDFModel, EEDFState, TwoTermOptions, EEDFResult, read_eedf_model, solve_eedf,
         PlasmaMechanism, PlasmaState, PlasmaReactor, PlasmaRHS, plasma_properties, plasma_rates,

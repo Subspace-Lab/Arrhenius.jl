@@ -392,6 +392,7 @@ energy settings. The state contains the network state followed by each surface's
 coverages and signed bulk deposition in kmol. No solid depletion or surface
 energy equation is assumed. `catalytic_diagnostics` reports combined gas, surface,
 and deposited-bulk mass and elemental inventories and their rates.
+Use `catalytic_deposition` for film diagnostics on individual surfaces.
 """
 struct CatalyticNetwork{N,S}
     network::N
@@ -610,5 +611,45 @@ function catalytic_diagnostics(rhs::CatalyticRHS,u,t=0.0)
 end
 catalytic_diagnostics(n::CatalyticNetwork,u,t=0.0) = catalytic_diagnostics(catalytic_rhs(n),u,t)
 
+"""
+    catalytic_deposition(network_or_rhs, u, t=0.0)
+
+Report net deposition at a `CatalyticNetwork` state. Return one record per
+attached surface in attachment order, with its reactor `node`, `area` in m²,
+and a `bulk` vector in mechanism species order. Surfaces without persistent
+bulk species have an empty vector. Each bulk record contains the species
+`name`, accumulated `amount` in kmol, `molar_flux` in kmol/m²/s,
+`thickness_change` in m, and `growth_rate` in m/s.
+
+Thickness changes use each species' fixed molar volume and the full surface
+area. They are equivalent uniform thicknesses calculated from the supplied
+state, so restarts retain earlier deposition. Negative values represent net
+removal, and the diagnostics do not limit etching by available solid.
+
+For the end of a solve, call `catalytic_deposition(network, solution.u[end], solution.t[end])`.
+"""
+function catalytic_deposition(rhs::CatalyticRHS, u, t=0.0)
+    system = rhs.system
+    rhs(similar(u), u, nothing, t)
+    return map(eachindex(system.surfaces)) do a
+        surface = system.surfaces[a]
+        mechanism = surface.mechanism
+        bulk_state_start = system.offsets[a]+mechanism.n_surface
+        bulk_species_start = mechanism.n_surface+mechanism.n_gas+1
+        production = rhs.workspaces[a].production_rates
+        bulk = map(eachindex(mechanism.bulk_molar_volumes)) do b
+            species_index = bulk_species_start+b-1
+            amount = u[bulk_state_start+b-1]
+            molar_flux = production[species_index]
+            molar_volume = mechanism.bulk_molar_volumes[b]
+            return (name=mechanism.species_names[species_index], amount, molar_flux,
+                thickness_change=(amount/surface.area)*molar_volume,
+                growth_rate=molar_flux*molar_volume)
+        end
+        return (node=surface.node, area=surface.area, bulk)
+    end
+end
+catalytic_deposition(n::CatalyticNetwork, u, t=0.0) = catalytic_deposition(catalytic_rhs(n), u, t)
+
 export ReactorSurface, CatalyticNetwork, CatalyticRHS, catalytic_state, catalytic_rhs
-export catalytic_jacobian!, catalytic_problem, solve_catalytic, catalytic_diagnostics
+export catalytic_jacobian!, catalytic_problem, solve_catalytic, catalytic_diagnostics, catalytic_deposition
