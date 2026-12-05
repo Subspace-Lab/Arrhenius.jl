@@ -31,6 +31,8 @@ native ideal-gas kinetics. Residence time controls replacement. Mixing time
 controls encounter frequency. The modified Curl step moves both particles
 toward their pair mean by a common uniform random fraction.
 
+From the repository root, use the `example/reactors` environment to run the example.
+
 ~~~julia
 using Arrhenius, Random
 include("example/reactors/ode_solver.jl")
@@ -45,13 +47,17 @@ println(result.mean_mass_fractions)
 println((mass_residual_kg=result.mass_residual, element_residual_kmol=result.element_residual))
 ~~~
 
-Columns of `result.particle_mass_fractions` are individual outlet-ensemble
-compositions at the final time. `result.particle_ages` gives the time since
-each particle entered. The cumulative flow ledger uses the compositions of
+Columns of `result.particle_mass_fractions` are the compositions of particles
+in the reactor at the final time. `result.mean_mass_fractions` is the mean
+across those columns. `result.particle_ages` gives the time since each
+particle entered. The cumulative flow ledger uses the compositions of
 particles at replacement, with exactly one equal-mass particle entering for
 each one that leaves. Thus the realized mass flow fluctuates around the
 nominal mass flow. For residence-time and mixing controls, disable chemistry
 with `chemistry=false`.
+
+Choose integrator settings that keep the accepted parcel states physical.
+Use the mass and element residuals to check numerical drift.
 
 ## Closed constant-volume internal-energy state
 

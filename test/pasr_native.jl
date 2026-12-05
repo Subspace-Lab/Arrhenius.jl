@@ -140,7 +140,8 @@ end
         throughflow_segregated = solve(model(0.25, Inf), initial)
         throughflow_mixed = solve(model(0.25, 0.025), initial)
         @test throughflow_segregated.mean_mass_fractions[3] == 0.0
-        @test throughflow_mixed.renewals > 0 && throughflow_mixed.mixing_events > 0
+        @test throughflow_mixed.renewals ≈ particles/0.25 atol=96
+        @test throughflow_mixed.mixing_events ≈ particles/(2*0.025) atol=216
         @test 0.05 < throughflow_mixed.mean_mass_fractions[3] < mixed.mean_mass_fractions[3]
         @test abs(throughflow_mixed.mass_residual) < 1e-12
         @test norm(throughflow_mixed.element_residual, Inf) < 1e-13
