@@ -12,6 +12,34 @@ gas = CreateSolution("mechanism.yaml"; data_paths=["shared-data"])
 
 Transport sidecars are optional for chemistry but should be regenerated after changing the mechanism or an imported YAML file when fitted transport data are needed. For multicomponent diffusion or Soret diffusion, export matching collision-integral data with mechanism/export_multicomponent.py; see [flame transport](flames.md#transport). Use `kinetics_reader=:sidecar` only when comparing against legacy kinetics arrays.
 
+## Reaction reduction
+
+`reduce_reactions` writes a separate, smaller reaction list after checking a caller-defined observable at each operating point. For example, use the final water mass fraction from an isothermal batch reactor as the observable. The example uses the `native_bdf` adapter from the [reactor examples](reactors.md).
+
+```julia
+points = [(temperature=1100.0, time=0.002), (temperature=1400.0, time=0.001)]
+function water_mass_fraction(gas, point)
+    reactor = IdealGasReactor(gas; temperature=point.temperature, pressure=one_atm,
+        mole_fractions=Dict("H2" => 2, "O2" => 1, "AR" => 4),
+        constraint=:constant_volume, energy=:isothermal)
+    solution = solve_reactor(reactor, (0.0, point.time); integrator=native_bdf,
+        reltol=1e-8, abstol=1e-14)
+    return reactor_properties(reactor, solution.u[end]).mass_fractions[species_index(gas, "H2O")]
+end
+
+report = reduce_reactions("local-mechanism.yaml", "reduced.yaml";
+    operating_points=points, quantity=water_mass_fraction, atol=1e-4, rtol=0.01)
+if report.output !== nothing
+    reduced = CreateSolution(report.output)
+end
+```
+
+Each trial reloads the candidate YAML and compares its observable to the **full mechanism** with `atol + rtol*abs(reference)` at every point. Give either tolerance as a scalar or one value per point. Return `nothing` from the callback to reject a trial at an unsuccessful point. The report lists each attempted removal, its measured errors, and the original one-based reaction indexes. A successful result keeps all species and retains the surviving reaction entries in source order. The greedy result depends on that order, and the error bound applies only to the supplied observable and points.
+
+The selected phase must be a local ideal gas using the root reaction list. Give `phase` explicitly if the input has multiple phases. The output contains only the selected phase. Independent elementary reactions are eligible individually. Marked elementary duplicates with the same net participant set are tried together, and groups with mixed flags, colliders, shared reactants and products, or specialized rates are kept. Use `candidates` to restrict the trials to complete eligible groups. An absent destination is required, and it remains absent when no deletion passes. The chemistry output is a standalone YAML file. Transport fits from an input sidecar are outside the rewrite.
+
+## Mechanism audit and refits
+
 Mechanism checks and an opt-in NASA7 continuity refit are available in Julia:
 
 ~~~julia
