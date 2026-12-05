@@ -14,20 +14,31 @@ Transport sidecars are optional for chemistry but should be regenerated after ch
 
 ## Reaction reduction
 
-`reduce_reactions` writes a separate, smaller reaction list after checking a caller-defined observable at each operating point. For example, use the final water mass fraction from an isothermal batch reactor as the observable. The example uses the `native_bdf` adapter from the [reactor examples](reactors.md).
+`reduce_reactions` writes a separate, smaller reaction list after checking a caller-defined observable at each operating point. This example uses the final water mass fraction from an isothermal batch reactor. Run it from the repository root with the optional [reactor example environment](reactors.md).
 
 ```julia
+using Arrhenius, SciMLBase, OrdinaryDiffEqBDF
+
+function trial_bdf(problem; kwargs...)
+    f = ODEFunction(problem.f; jac=problem.jac, tgrad=problem.tgrad)
+    ode = ODEProblem(f, problem.u0, problem.tspan, problem.p)
+    outside_domain(u, p, t) = !all(isfinite, u) || u[end] <= 0 ||
+        minimum(view(u, 1:length(u)-1)) < -1e-13
+    return solve(ode, QNDF(); isoutofdomain=outside_domain, kwargs...)
+end
+
 points = [(temperature=1100.0, time=0.002), (temperature=1400.0, time=0.001)]
 function water_mass_fraction(gas, point)
     reactor = IdealGasReactor(gas; temperature=point.temperature, pressure=one_atm,
         mole_fractions=Dict("H2" => 2, "O2" => 1, "AR" => 4),
         constraint=:constant_volume, energy=:isothermal)
-    solution = solve_reactor(reactor, (0.0, point.time); integrator=native_bdf,
-        reltol=1e-8, abstol=1e-14)
+    solution = solve_reactor(reactor, (0.0, point.time); integrator=trial_bdf,
+        reltol=1e-10, abstol=1e-15, save_everystep=false)
+    successful_retcode(solution) || return nothing
     return reactor_properties(reactor, solution.u[end]).mass_fractions[species_index(gas, "H2O")]
 end
 
-report = reduce_reactions("local-mechanism.yaml", "reduced.yaml";
+report = reduce_reactions(joinpath("mechanism", "h2o2.yaml"), "reduced.yaml";
     operating_points=points, quantity=water_mass_fraction, atol=1e-4, rtol=0.01)
 if report.output !== nothing
     reduced = CreateSolution(report.output)

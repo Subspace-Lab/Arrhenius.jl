@@ -117,7 +117,8 @@ Greedily remove reaction groups from a local ideal-gas YAML phase, in
 source order. For every trial, load a fresh structurally reduced YAML file
 with [`CreateSolution`](@ref) and call `quantity(gas, operating_point)` for
 each supplied point. The callback returns a scalar physical observable or
-`nothing` for a failed point. A deletion is accepted only if every finite
+`nothing` for a failed point. Use a deterministic callback that computes
+each point independently. A deletion is accepted only if every finite
 candidate value differs from the full input by at most
 `atol + rtol*abs(reference)`. Tolerances may be scalars or per-point lists.
 Exceptions from the callback propagate without publishing an output.

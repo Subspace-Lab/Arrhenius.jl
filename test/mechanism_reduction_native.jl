@@ -144,6 +144,27 @@ end
     end
 end
 
+@testset "Specialized chemistry remains intact" begin
+    mktempdir() do directory
+        input = joinpath(directory, "full.yaml")
+        output = joinpath(directory, "reduced.yaml")
+        channels = [("A => B",2.0,false), ("A => C",1e-5,false),
+                    ("B => D",1e-5,false), ("B + M => D + M",1e-5,false)]
+        reduction_test_mechanism(input, ["A","B","C","D"], channels)
+        document = YAML.load_file(input)
+        document["reactions"][4]["type"] = "three-body"
+        document["reactions"][4]["efficiencies"] = Dict("A"=>2.0)
+        YAML.write_file(input, document)
+        points = [(temperature=600.,time=1.0)]
+        quantity = reduction_test_product
+        result = reduce_reactions(input, output; operating_points=points, quantity, atol=.01)
+        @test result.removed_reactions == [2]
+        @test [d.reactions for d in result.decisions] == [[1],[2]]
+        @test YAML.load_file(output)["reactions"] == document["reactions"][[1,3,4]]
+        @test CreateSolution(output).n_reactions == 3
+    end
+end
+
 @testset "Longer physical chain reduction" begin
     mktempdir() do directory
         input = joinpath(directory, "chain.yaml")
@@ -163,6 +184,8 @@ end
         analytical = 1-exp(-t)*sum(t^n/factorial(n) for n in 0:5)
         @test gas.n_reactions == 6
         @test quantity(gas,points[2]) ≈ analytical atol=1e-9
+        # Full mechanism from an independent Poisson-uniformized Markov chain.
+        @test result.cases[2].reference ≈ 0.38403929760363 atol=1e-9
         @test all(c -> c.absolute_error < 1e-6, result.cases)
     end
 end
