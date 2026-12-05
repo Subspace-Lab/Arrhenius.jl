@@ -75,6 +75,7 @@ end
         u = catalytic_state(system)
         rhs = catalytic_rhs(system)
         report = catalytic_diagnostics(rhs,u)
+        @test isempty(only(catalytic_deposition(rhs,u)).bulk)
         @test abs(report.mass_rate) < 1e-18
         @test maximum(abs,report.element_rates) < 1e-18
         @test report.derivative[kH] < 0
