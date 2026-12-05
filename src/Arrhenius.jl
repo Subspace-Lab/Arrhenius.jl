@@ -21,6 +21,7 @@ module Arrhenius
     include("IonTransport.jl")
     include("MulticomponentTransport.jl")
     include("DustyGasTransport.jl")
+    include("PorousElectrolyteSaltTransport.jl")
     include("Equilibrium.jl")
 include("SignedEquilibrium.jl")
     include("IdealGasStates.jl")
