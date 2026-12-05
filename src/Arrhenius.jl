@@ -30,6 +30,7 @@ include("SignedEquilibrium.jl")
     include("ReactorNetworks.jl")
     include("MovingWallReactors.jl")
     include("SurfaceKinetics.jl")
+    include("SurfaceFilmTransfer.jl")
     include("CondensedEquilibrium.jl")
     include("CoverageDependentThermo.jl")
 
