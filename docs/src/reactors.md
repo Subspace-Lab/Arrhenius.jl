@@ -110,3 +110,45 @@ messages. Public property/RHS/Jacobian calls retain their existing exception typ
 This does not add recovery around exceptions thrown directly by an ODE RHS or
 Jacobian callback, or change any other reactor adapter. The physical `1e-7 J`
 criterion and the default temperature-coordinate limitation of #59 remain unchanged.
+
+## Prescribed droplet evaporation
+
+An [`EvaporatingDropletParcel`](@ref) represents already separated spherical
+droplets of one liquid with a common initial diameter. The prescribed law
+`D² = D₀² - K(t - t₀)` applies until extinction. The remaining liquid mass
+is `m₀(D/D₀)³`. The input `K` has units m²/s. This is the steady evaporation
+limit from [NASA/TM–2004-212910, Eq. 28](https://ntrs.nasa.gov/api/citations/20040084641/downloads/20040084641.pdf#page=14).
+
+The following setup adds vapor and latent cooling to the native reactor
+network. Run it from the repository root with the optional `example/reactors`
+environment described above.
+
+~~~julia
+using Arrhenius
+include("example/reactors/network_solver.jl")
+
+gas = CreateSolution("mechanism/h2o2.yaml")
+cylinder = WellStirredReactor(gas; temperature=650.0, pressure=1.2e5,
+    mole_fractions=Dict("AR" => 1.0), volume=5e-4, chemistry=false)
+parcel = EvaporatingDropletParcel(initial_mass=1e-5, initial_diameter=40e-6,
+    evaporation_constant=4e-7, latent_heat=2.30e6, start_time=0.001)
+feed = droplet_evaporation_feed(parcel, gas; vapor_species="H2O", vapor_temperature=360.0)
+network = ReactorNetwork(merge((; cylinder), feed.nodes); flows=feed.flows, walls=feed.walls)
+model = MovingWallNetwork(network; walls=())
+tspan = (0.0, 0.006)
+stops = [t for t in (parcel.start_time, parcel.extinction_time) if tspan[1] < t < tspan[2]]
+result = solve_moving_wall(model, tspan; integrator=native_network_bdf, tstops=stops,
+    reltol=1e-10, abstol=1e-14)
+gas_state = moving_wall_diagnostics(model, result.u[end], result.t[end])
+parcel_state = droplet_evaporation(parcel, result.t[end])
+~~~
+
+The gas receives the vapor's enthalpy at the prescribed interface temperature
+and supplies the latent heat. With negligible liquid displaced volume, the
+remaining liquid energy is `liquid_mass * (h_vapor - latent_heat)` using the
+same enthalpy reference as the gas. Add this to the gas internal energy and
+the piston work ledger for a closed, otherwise adiabatic gas-plus-liquid
+balance. For mass, add the remaining liquid to the gas mass. `latent_energy`
+is already included in the gas energy balance through the heat-transfer wall.
+The prescribed inputs approximate a fixed transport environment. Jet breakup,
+gas entrainment, droplet heating, and transport feedback need separate models.
