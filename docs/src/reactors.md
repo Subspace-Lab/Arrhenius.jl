@@ -21,6 +21,38 @@ println((temperature_K=final.temperature, pressure_Pa=final.pressure))
 
 reactor_properties reports thermodynamic state and conserved quantities so callers can inspect integration drift. Arrhenius.jl does not select a mandatory integrator. See the [reactor examples](examples.md#reactors).
 
+## Open stochastic partially stirred reactor
+
+Use [`PartiallyStirredReactor`](@ref) with [`solve_pasr`](@ref) to resolve
+composition fluctuations at prescribed temperature and pressure. Random
+through-flow replaces individual particles with feed. Independent molecular
+mixing exchanges species between pairs, and each particle reacts using the
+native ideal-gas kinetics. Residence time controls replacement. Mixing time
+controls encounter frequency. The modified Curl step moves both particles
+toward their pair mean by a common uniform random fraction.
+
+~~~julia
+using Arrhenius, Random
+include("example/reactors/ode_solver.jl")
+
+gas = CreateSolution("mechanism/h2o2.yaml")
+reactor = PartiallyStirredReactor(gas; temperature=1100.0, mass=0.02,
+    residence_time=0.005, mixing_time=0.001,
+    inlet_mass_fractions=Dict("H2"=>0.04, "O2"=>0.28, "AR"=>0.68))
+result = solve_pasr(reactor, (0.0, 0.01); particles=32, rng=MersenneTwister(42),
+    integrator=native_bdf, reltol=1e-8, abstol=1e-14, save_everystep=false)
+println(result.mean_mass_fractions)
+println((mass_residual_kg=result.mass_residual, element_residual_kmol=result.element_residual))
+~~~
+
+Columns of `result.particle_mass_fractions` are individual outlet-ensemble
+compositions at the final time. `result.particle_ages` gives the time since
+each particle entered. The cumulative flow ledger uses the compositions of
+particles at replacement, with exactly one equal-mass particle entering for
+each one that leaves. Thus the realized mass flow fluctuates around the
+nominal mass flow. For residence-time and mixing controls, disable chemistry
+with `chemistry=false`.
+
 ## Closed constant-volume internal-energy state
 
 `InternalEnergyReactor` is an opt-in closed, rigid, adiabatic ideal-gas model.

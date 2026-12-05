@@ -4,6 +4,7 @@ module Arrhenius
     using SHA
     using LinearAlgebra
     using SparseArrays
+    using Random: AbstractRNG, rand, randexp
 
     include("Constants.jl")
     include("BlowersMasel.jl")
@@ -26,6 +27,7 @@ include("SignedEquilibrium.jl")
     include("IdealGasStates.jl")
     include("IdealGasMixing.jl")
     include("Reactors.jl")
+    include("PartiallyStirredReactors.jl")
     include("InternalEnergyReactors.jl")
     include("ReactorNetworks.jl")
     include("MovingWallReactors.jl")
