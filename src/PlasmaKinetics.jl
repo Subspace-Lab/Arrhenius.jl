@@ -169,6 +169,9 @@ function PlasmaState(m::PlasmaMechanism; temperature=m.initial_temperature,
     return PlasmaState(m, T, rho, E, Y)
 end
 
+_plasma_joule_density(N,Xe,mobility,E) =
+    _EEDF_ELECTRON_CHARGE * N * Xe * mobility * E^2
+
 "Return independent composition arrays and the two-temperature ideal-plasma properties."
 function plasma_properties(s::PlasmaState)
     m = s.mechanism
@@ -183,7 +186,7 @@ function plasma_properties(s::PlasmaState)
     N = s.density * inverse_mw * _EEDF_AVOGADRO_KMOL
     mobility = s.eedf === nothing ? nothing : s.eedf.mobility
     joule = mobility === nothing ? nothing :
-        _EEDF_ELECTRON_CHARGE * N * X[m.electron_index] * mobility * s.electric_field^2
+        _plasma_joule_density(N,X[m.electron_index],mobility,s.electric_field)
     return merge(basic, (electric_field=s.electric_field,
         reduced_electric_field=s.electric_field/N, electron_mobility=mobility,
         joule_heating=joule))
