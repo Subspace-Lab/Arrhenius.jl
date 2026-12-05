@@ -26,19 +26,34 @@ _catalytic_stats(f)=_counterflow_stats(getfield(getfield(f,:flow),:flow))
     CatalyticImpingingJet(gas, surface; reactants, mdot, T_inlet=300,
                          T_surface=900, P=one_atm, width=.1, coverages)
 
-Couple an ideal gas jet to stationary surface coverages. The wall has fixed
-temperature and zero normal velocity. Surface gas production sets the wall
-species flux; surface reaction heat is removed by the prescribed thermostat.
+Couple an ideal gas jet to stationary surface coverages at a fixed-temperature
+wall. Surface gas production sets the wall species flux. With persistent bulk
+species, the total wall-normal gas flux balances net gas consumption or
+production. Positive axial velocity points from the inlet into the wall.
+Bulk solids have unit activity and the wall geometry is fixed. Surface heat
+release is evaluated at the prescribed wall temperature.
 The gas must be the surface mechanism's companion phase, in its original order.
-Persistent bulk phases, deposition, and moving walls are not supported.
 Initialization uses a linear temperature profile and inlet gas composition.
 """
 function CatalyticImpingingJet(gas,surface::SurfaceMechanism;reactants,mdot,
         T_inlet=300.,T_surface=900.,P=one_atm,width=.1,grid=nothing,
         coverages=surface.initial_coverages)
-    isempty(surface.bulk_molar_volumes) || throw(ArgumentError("catalytic wall requires no persistent bulk mass exchange"))
-    gas.species_names==surface.species_names[surface.n_surface+1:surface.n_surface+surface.n_gas] ||
+    gas_indices = surface.n_surface+1:surface.n_surface+surface.n_gas
+    gas.species_names==surface.species_names[gas_indices] ||
         throw(ArgumentError("surface companion gas species order required"))
+    length(surface.bulk_molar_volumes) == length(surface.species_names)-last(gas_indices) ||
+        throw(ArgumentError("one molar volume per bulk species required"))
+    if !isempty(surface.bulk_molar_volumes)
+        all(volume -> isfinite(volume) && volume > 0, surface.bulk_molar_volumes) ||
+            throw(ArgumentError("positive finite bulk molar volumes required"))
+        isapprox(gas.MW, surface.molecular_weights[gas_indices]; rtol=1e-12) ||
+            throw(ArgumentError("surface companion gas molecular weights required"))
+        mass = transpose(surface.molecular_weights)
+        net = mass*surface.stoichiometry
+        gross = abs.(mass)*abs.(surface.stoichiometry)
+        all(abs.(net) .<= 1e-10 .* gross) ||
+            throw(ArgumentError("surface gas, site and bulk species must conserve mass"))
+    end
     s=IdealSurface(surface;temperature=T_surface,pressure=P,
         mole_fractions=mole_fractions(gas,reactants),coverages)
     flow=ImpingingJet(gas;reactants,mdot,T_inlet,T_surface,P,width,grid,initial_products=:inlet)
@@ -113,6 +128,13 @@ end
 CounterflowWorkspace(f::CatalyticImpingingJet)=CatalyticFlameWorkspace(
     CounterflowWorkspace(f.flow),SurfaceWorkspace(f.surface),zeros(f.surface.n_surface))
 
+_catalytic_has_bulk(f) = !isempty(f.surface.bulk_molar_volumes)
+
+function _catalytic_gas_mass_production(f,w)
+    ns,ng = f.surface.n_surface,f.surface.n_gas
+    return f.surface_multiplier*dot(f.gas.MW,@view(w.surface.production_rates[ns+1:ns+ng]))
+end
+
 # Coverage residuals are scaled in seconds, independently of the gas equations.
 const _catalytic_coverage_timescale=1e-4
 function _catalytic_surface_residual!(r,f,u,w;theta=f.coverages,previous=nothing,dt=Inf)
@@ -137,6 +159,8 @@ function counterflow_residual!(r,f::CatalyticImpingingJet,u=f.state,
     counterflow_residual!(r,f.flow.flow,u,w.flow;
         previous=isnothing(previous) ? nothing : previous.gas,dt,kwargs...)
     p=w.properties; n,N=f.gas.n_species,length(f.grid)
+    has_bulk = _catalytic_has_bulk(f)
+    wall_excess = has_bulk ? w.excess_right : f.dependent_species
     # Extend the final face's diffusion law smoothly through negative Newton
     # trial traces. At a physical composition this is the unchanged mixture
     # mole-gradient flux. Clipping a wall trace inside this boundary equation
@@ -156,8 +180,10 @@ function counterflow_residual!(r,f::CatalyticImpingingJet,u=f.state,
     jm,jp=u[end,left]>0 ? (left-1,left) : (left,N)
     enthalpy_change=0.; cpwall=0.
     for k in 1:n
-        if k!=f.dependent_species
+        if has_bulk || k!=f.dependent_species
             r[k+1,left]-=_flame_timescale/p.rho[left]*delta_flux[k]/cell
+        end
+        if k!=wall_excess
             r[k+1,N]+=delta_flux[k]
         end
         enthalpy_change+=.5*delta_flux[k]*(p.h[k,jp]-p.h[k,jm])/((f.grid[jp]-f.grid[jm])*f.gas.MW[k])
@@ -168,7 +194,7 @@ function counterflow_residual!(r,f::CatalyticImpingingJet,u=f.state,
         for j in 2:N-1
             chemical=0.; cp=0.
             for k in 1:n
-                k!=f.dependent_species && (r[k+1,j]+=(f.gas_multiplier-1)*
+                (has_bulk || k!=f.dependent_species) && (r[k+1,j]+=(f.gas_multiplier-1)*
                     _flame_timescale/p.rho[j]*f.gas.MW[k]*p.source[k,j])
                 chemical+=p.h[k,j]*p.source[k,j]
                 cp+=u[k+1,j]*p.cp[k,j]/f.gas.MW[k]
@@ -179,8 +205,13 @@ function counterflow_residual!(r,f::CatalyticImpingingJet,u=f.state,
     end
     _catalytic_surface_residual!(w.coverage_residual,f,u,w;previous,dt)
     for k in 1:n
-        k==f.dependent_species && continue
+        k==wall_excess && continue
         r[k+1,N]+=f.surface_multiplier*w.surface.production_rates[f.surface.n_surface+k]*f.gas.MW[k]
+    end
+    if has_bulk
+        # The terminal species equations sum to this boundary condition when
+        # the wall mass fractions sum to one and diffusive fluxes sum to zero.
+        r[end,N] = u[end,N]+_catalytic_gas_mass_production(f,w)
     end
     return r
 end
@@ -188,6 +219,7 @@ end
 function _catalytic_newton!(f,w;previous=nothing,dt=Inf,maxiters=50,tolerance=1e-10,loglevel=0)
     u,theta=f.state,f.coverages
     B,N=size(u); ns=length(theta); n=f.gas.n_species; bandwidth=2B-1
+    has_bulk = _catalytic_has_bulk(f)
     r=similar(u); trial=similar(u); rt=similar(u); rs=zeros(ns); rst=zeros(ns)
     oldtheta=copy(theta)
     border=zeros(length(u),ns); C=zeros(ns,B); D=zeros(ns,ns)
@@ -212,6 +244,7 @@ function _catalytic_newton!(f,w;previous=nothing,dt=Inf,maxiters=50,tolerance=1e
             # Re-evaluate the base state after the colored gas perturbations.
             counterflow_residual!(r,f,u,w;previous,dt)
             rs .= w.coverage_residual
+            wall_excess = has_bulk ? w.excess_right : f.dependent_species
             fill!(border,0.)
             for k in 1:ns
                 h=1e-7*max(abs(theta[k]),1e-5)
@@ -219,20 +252,27 @@ function _catalytic_newton!(f,w;previous=nothing,dt=Inf,maxiters=50,tolerance=1e
                 _catalytic_surface_residual!(rst,f,u,w;previous,dt)
                 D[:,k].=(rst.-rs)./h
                 for i in 1:n
-                    i==f.dependent_species && continue
+                    i==wall_excess && continue
                     # Only the final gas node is directly coupled to coverages.
                     row=(N-1)*B+i+1
                     border[row,k]=f.surface_multiplier*w.surface.production_rates[ns+i]*f.gas.MW[i]
                 end
+                if has_bulk
+                    border[end,k] = _catalytic_gas_mass_production(f,w)
+                end
                 theta[k]=oldtheta[k]
             end
             _catalytic_surface_residual!(rst,f,u,w;previous,dt)
+            base_gas_mass = has_bulk ? _catalytic_gas_mass_production(f,w) : 0.
             for k in 1:ns
                 h=1e-7*max(abs(theta[k]),1e-5)
                 for i in 1:n
-                    i==f.dependent_species && continue
+                    i==wall_excess && continue
                     row=(N-1)*B+i+1
                     border[row,k]=(border[row,k]-f.surface_multiplier*w.surface.production_rates[ns+i]*f.gas.MW[i])/h
+                end
+                if has_bulk
+                    border[end,k] = (border[end,k]-base_gas_mass)/h
                 end
             end
             for k in 1:B
@@ -366,7 +406,16 @@ end
 
 heat_release_rate(f::CatalyticImpingingJet)=f.gas_multiplier .* heat_release_rate(f.flow)
 
-"Surface rates, wall mass fluxes and elemental balances in SI units."
+"""
+    catalytic_wall_diagnostics(f)
+
+Surface rates, wall mass fluxes and elemental balances in SI units. With
+persistent bulk species, `wall_gas_mass_flux` is positive toward the wall,
+`bulk_mass_flux` is positive for net solid growth (both kg/m²/s), and
+`wall_mass_residual` is the sum of wall gas flux and net gas mass production.
+The signed `bulk_molar_flux` (kmol/m²/s) and `bulk_growth_rate` (m/s) follow
+`bulk_species_names`.
+"""
 function catalytic_wall_diagnostics(f::CatalyticImpingingJet)
     w=CounterflowWorkspace(f); r=similar(f.state)
     counterflow_residual!(r,f,f.state,w)
@@ -374,13 +423,20 @@ function catalytic_wall_diagnostics(f::CatalyticImpingingJet)
     production=f.surface_multiplier.*w.surface.production_rates
     gas_production=production[ns+1:ns+ng]
     wall_flux=copy(w.properties.flux[:,end])
-    return (coverages=copy(f.coverages),coverage_rates=f.surface_multiplier.*w.surface.coverage_rates,
+    result = (coverages=copy(f.coverages),coverage_rates=f.surface_multiplier.*w.surface.coverage_rates,
         coverage_sum=sum(f.coverages),surface_production_rates=production,
         gas_production_rates=gas_production,diffusive_mass_flux=wall_flux,
         wall_species_residual=wall_flux.+f.state[end,end].*f.state[2:ng+1,end].+gas_production.*f.gas.MW,
         elemental_production=f.surface.elemental_matrix*production,
         total_mass_production=dot(f.surface.molecular_weights,production),
         surface_heat_release=-dot(w.surface.enthalpy,production),flow_residual=norm(r,Inf))
+    _catalytic_has_bulk(f) || return result
+    bulk_indices = ns+ng+1:length(production)
+    bulk_molar_flux = production[bulk_indices]
+    return (;result...,wall_gas_mass_flux=f.state[end,end],wall_mass_residual=r[end,end],
+        bulk_species_names=f.surface.species_names[bulk_indices],bulk_molar_flux,
+        bulk_mass_flux=dot(f.surface.molecular_weights[bulk_indices],bulk_molar_flux),
+        bulk_growth_rate=bulk_molar_flux.*f.surface.bulk_molar_volumes)
 end
 
 export CatalyticImpingingJet, set_catalytic_reactions!, set_catalytic_inlet!

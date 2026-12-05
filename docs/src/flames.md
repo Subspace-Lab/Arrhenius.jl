@@ -14,8 +14,18 @@ BurnerFlame also supports measured temperature profiles through set_temperature_
 - CounterflowPremixedFlame models opposed premixed streams.
 - CounterflowTwinPremixedFlame models a symmetric twin flame from two premixed streams.
 - ImpingingJet models an axisymmetric premixed jet directed at an inert wall.
+- CatalyticImpingingJet couples the impinging gas to a surface mechanism with
+  stationary coverages and a prescribed wall temperature. With persistent bulk
+  species, the wall-normal gas flow balances net gas production or consumption.
+  Positive wall velocity points from the inlet toward the solid.
 
 See the [examples index](examples.md#flames) for runnable entry points and required input data.
+
+After solving a depositing jet with `solve!`, use
+`catalytic_wall_diagnostics(jet)` to inspect the wall gas mass flux, signed
+bulk molar fluxes, film growth rates, and species and total mass balance.
+The film rates assume constant molar volume and unit bulk activity. The wall
+geometry remains fixed while the gas equations are solved.
 
 ## Ionized flames
 
