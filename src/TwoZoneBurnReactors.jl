@@ -138,17 +138,6 @@ function two_zone_burn_problem(model::PrescribedBurnTwoZone, tspan; initial_stat
             isoutofdomain=(u,p,t) -> _two_zone_isoutofdomain(u))
 end
 
-"""
-    solve_two_zone_burn(model, tspan; integrator, initial_state=nothing, kwargs...)
-
-Integrate the prescribed burn with the caller's `integrator(problem; kwargs...)`
-and return its solution unchanged.
-"""
-function solve_two_zone_burn(model::PrescribedBurnTwoZone, tspan; integrator,
-                             initial_state=nothing, kwargs...)
-    return integrator(two_zone_burn_problem(model, tspan; initial_state); kwargs...)
-end
-
 function _two_zone_thermal_state(model, eta, volume)
     gamma = model.gamma
     log_pressure_ratio = log1p(eta) - gamma*log(volume/model.initial_volume)
@@ -230,7 +219,7 @@ This early-flame model assumes a mechanically relaxed kernel and uniform
 zones. Ignition viability, stretch, turbulence, quench and the shape of a
 front after wall contact require additional models.
 """
-struct SphericalFlameTwoZone{C,S,D}
+struct SphericalFlameTwoZone{C<:PrescribedBurnTwoZone,S,D}
     cylinder::C
     seed_fraction::Float64
     spark_energy::Float64
@@ -309,9 +298,12 @@ function two_zone_burn_problem(model::SphericalFlameTwoZone, tspan; initial_stat
     cylinder = model.cylinder
     times = _two_zone_span(cylinder, tspan)
     ignition = two_zone_burn_state(model)
-    if isnothing(initial_state)
-        times[1] == cylinder.start_time || throw(ArgumentError("restart requires the earlier final state"))
+    if times[1] == cylinder.start_time
+        isnothing(initial_state) || initial_state == ignition ||
+            throw(ArgumentError("the start state must match the post-ignition state"))
         initial_state = ignition
+    elseif isnothing(initial_state)
+        throw(ArgumentError("restart requires the earlier final state"))
     end
     _two_zone_isoutofdomain(initial_state) && throw(ArgumentError("invalid two-zone cylinder state"))
     ignition[1] <= initial_state[1] < 1 && initial_state[2] >= ignition[2] ||
@@ -329,6 +321,7 @@ function two_zone_burn_problem(model::SphericalFlameTwoZone, tspan; initial_stat
                                         thermal.pressure)
         # rho_u/m = 1/volume_scale on the unburned isentrope.
         burn_rate = (4π*radius^2/thermal.volume_scale)*speed
+        isfinite(burn_rate) || throw(DomainError(burn_rate, "finite burned fraction rate required"))
         return _two_zone_derivatives!(du, burn_rate, heat_scale, cylinder.gamma,
                                       volume/cylinder.initial_volume, thermal.pressure, volume_rate)
     end
@@ -337,7 +330,14 @@ function two_zone_burn_problem(model::SphericalFlameTwoZone, tspan; initial_stat
             wall_clearance=wall_clearance)
 end
 
-function solve_two_zone_burn(model::SphericalFlameTwoZone, tspan; integrator,
+"""
+    solve_two_zone_burn(model, tspan; integrator, initial_state=nothing, kwargs...)
+
+Integrate with the caller's `integrator(problem; kwargs...)` and return its
+solution. For a spherical front, the integrator must honor the
+wall-clearance stopping condition.
+"""
+function solve_two_zone_burn(model::Union{PrescribedBurnTwoZone,SphericalFlameTwoZone}, tspan; integrator,
                              initial_state=nothing, kwargs...)
     return integrator(two_zone_burn_problem(model, tspan; initial_state); kwargs...)
 end

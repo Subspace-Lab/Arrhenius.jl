@@ -101,6 +101,9 @@ predictions also require suitable mixture thermochemistry, an ignition
 kernel model or measured seed, and stretch and turbulence corrections
 when relevant.
 
+Run the analytical contact and native planar-speed handoff checks with
+`julia --project=example/reactors test/spherical_flame_two_zone_qndf.jl`.
+
 ## Closed constant-volume internal-energy state
 
 `InternalEnergyReactor` is an opt-in closed, rigid, adiabatic ideal-gas model.

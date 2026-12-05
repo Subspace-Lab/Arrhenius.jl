@@ -3,7 +3,8 @@ using OrdinaryDiffEqBDF
 
 function native_network_bdf(problem; callback=nothing, kwargs...)
     if hasproperty(problem, :wall_clearance)
-        wall_contact = ContinuousCallback(problem.wall_clearance, nothing, terminate!)
+        clearance(u, t, integrator) = problem.wall_clearance(u, integrator.p, t)
+        wall_contact = ContinuousCallback(clearance, nothing, terminate!)
         callback = CallbackSet(wall_contact, callback)
     end
     f = ODEFunction(problem.f; jac=problem.jac, tgrad=problem.tgrad)
