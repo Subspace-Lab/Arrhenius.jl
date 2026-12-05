@@ -59,6 +59,15 @@
         @test iszero(plasma_properties(state).joule_heating)
         @test iszero(state.electric_field)
         @test_throws DomainError set_absorbed_power_density!(state,0.0; bracket=(0.1td,0.5td),options)
+        set_absorbed_power_density!(state,0.0; bracket=(0.0,0.0),
+            options=TwoTermOptions(low_field_threshold=0.0))
+        @test iszero(state.electric_field) && state.eedf.iterations == 0
+        @test_throws ArgumentError set_absorbed_power_density!(state,q;
+            bracket=(0.0,nextfloat(options.low_field_threshold)),options)
+        set_absorbed_power_density!(state,q; bracket=(0.0,options.low_field_threshold),options)
+        @test state.eedf.iterations == 0
+        @test plasma_properties(state).joule_heating ≈ q rtol=options.rtol
+        set_absorbed_power_density!(state,0.0; bracket=(0.0,0.0),options)
 
         neutral = PlasmaState(mechanism; mole_fractions=Dict("H2"=>0.7,"H"=>0.3))
         @test_throws DomainError set_absorbed_power_density!(neutral,q; bracket=thermal_bracket,options)

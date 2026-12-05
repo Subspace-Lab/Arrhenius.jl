@@ -5,7 +5,8 @@ function _plasma_power_operating_point(m,p,power_density,bracket,options,
     q = Float64(power_density)
     isfinite(q) && q >= 0 || throw(ArgumentError("power density must be finite and nonnegative"))
     lo,hi = Float64.(bracket)
-    isfinite(hi) && 0 <= lo < hi ||
+    zero_bracket = q == 0 && lo == 0 && hi == 0
+    isfinite(hi) && (0 <= lo < hi || zero_bracket) ||
         throw(ArgumentError("reduced field bracket must be finite, increasing, and nonnegative"))
     isfinite(power_rtol) && 0 < power_rtol < 1 ||
         throw(ArgumentError("power_rtol must be between zero and one"))
@@ -26,13 +27,24 @@ function _plasma_power_operating_point(m,p,power_density,bracket,options,
     q == 0 && lo != 0 &&
         throw(DomainError(q,"zero power requires zero in the reduced field bracket"))
 
-    # Check the fields as they will be represented by the stored absolute E.
-    elec_lo,elec_hi = lo*N,hi*N
-    isfinite(elec_hi) && elec_lo < elec_hi ||
-        throw(ArgumentError("reduced field bracket has no finite absolute field interval"))
-    lo_branch,hi_branch = elec_lo/N <= threshold,elec_hi/N <= threshold
-    lo_branch == hi_branch ||
+    fallback_branch = lo <= threshold
+    fallback_branch == (hi <= threshold) ||
         throw(ArgumentError("reduced field bracket crosses the EEDF fallback threshold"))
+
+    # Round an endpoint inward if converting to the stored absolute field
+    # would otherwise place it on the other side of the EEDF threshold.
+    elec_lo,elec_hi = lo*N,hi*N
+    isfinite(elec_hi) ||
+        throw(ArgumentError("reduced field bracket has a nonfinite absolute field"))
+    if fallback_branch && elec_hi/N > threshold
+        elec_hi = prevfloat(elec_hi)
+    elseif !fallback_branch && elec_lo/N <= threshold
+        elec_lo = nextfloat(elec_lo)
+    end
+    (elec_lo < elec_hi || zero_bracket) ||
+        throw(ArgumentError("reduced field bracket has no finite absolute field interval"))
+    (elec_lo/N <= threshold) == (elec_hi/N <= threshold) == fallback_branch ||
+        throw(ArgumentError("reduced field bracket has no representable interval on its branch"))
 
     model = m.thermal.eedf_model
     input = _accepted_eedf_state(model; T=p.T, P=p.P,
@@ -85,12 +97,13 @@ the matched density times the current reactor volume.
 
 Supply a reduced-field bracket in V·m² wholly within the Maxwellian fallback
 or the Boltzmann branch selected by `options.low_field_threshold`. A bracket
-selects an operating point and may have more than one root. Zero power
-selects zero field and requires zero in the bracket. Each trial solves the
-existing EEDF from its default initial condition. Bisection accepts a
-candidate when the absolute power residual is at most
-`power_atol + power_rtol*power_density`. An invalid bracket, an unbracketed
-target or a failed solve leaves the supplied state or RHS unchanged.
+selects an operating point and may have more than one root. The zero-power
+target selects zero field and also allows the bracket `(0, 0)`. Each trial
+solves the existing EEDF from its default initial condition. Bisection and
+endpoint acceptance compare the computed power residual with
+`power_atol + power_rtol*power_density`, subject to floating-point roundoff.
+An invalid bracket, a target outside the endpoint powers and tolerance, or a
+failed solve leaves the supplied state or RHS unchanged.
 
 Gas state and stored electron temperature are held fixed for the inversion.
 Between explicit calls the field and mobility are frozen; the reactor's
