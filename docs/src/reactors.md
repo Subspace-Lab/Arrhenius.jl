@@ -50,7 +50,8 @@ println((pressure_Pa=report.pressure, energy_residual_J=report.energy_residual))
 This example ends at a burned fraction of 0.9. Positive work is energy
 delivered by the cylinder during expansion. Use the reported energy residual
 to check that the integrated work, heat input and change in internal energy
-agree. Each zone reports `temperature=nothing` while it is absent.
+agree. The volume callback's second value must be the time derivative of its
+first value. Each zone reports `temperature=nothing` while it is absent.
 
 ## Closed constant-volume internal-energy state
 

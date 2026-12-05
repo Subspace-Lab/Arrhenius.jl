@@ -10,7 +10,9 @@ transferred. `heat_release` adds energy in J per kg transferred to the
 burned zone. The initial temperature is in K and trapped mass is in kg.
 
 Supply the cylinder `volume` as a constant in m³ or a function returning
-`(volume, volume_rate)` in m³ and m³/s. Supply `burn_rate` as the prescribed
+`(volume, volume_rate)` in m³ and m³/s. The rate must be the derivative of
+the volume for the pressure work and first-law diagnostic to agree. Supply
+`burn_rate` as the prescribed
 nonnegative derivative of burned mass fraction in s⁻¹, as a constant or a
 function. Callbacks use absolute time in seconds. End the burn or set the
 rate to zero before the integral exceeds one. The model resolves mass

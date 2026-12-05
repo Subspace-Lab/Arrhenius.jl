@@ -134,6 +134,18 @@ end
     @test fully_burned.unburned.volume == 0
     check_balances(fully_burned)
 
+    full_burn_rate(t) = 0 <= t < duration ? 6*(t/duration)*(1-t/duration)/duration : 0.0
+    complete = PrescribedBurnTwoZone(; inputs..., volume, burn_rate=full_burn_rate)
+    completed = solve_two_zone_burn(complete, (0.0, duration); integrator=two_zone_test_rk4)
+    completed_state = last(completed.u)
+    completed_report = two_zone_burn_diagnostics(complete, completed_state, duration)
+    @test completed_report.burned_fraction ≈ 1.0 atol=1e-13
+    @test completed_report.burned.temperature ≈ temperature+(gamma-1)*heat_release/gas_constant
+    coasting = solve_two_zone_burn(complete, (duration, 2duration); integrator=two_zone_test_rk4,
+                                   initial_state=completed_state)
+    @test last(coasting.u) == completed_state
+    check_balances(two_zone_burn_diagnostics(complete, last(coasting.u), 2duration))
+
     problem = two_zone_burn_problem(expanding, (0.0, duration); initial_state=[0.2,0.3,0.4])
     du, perturbed, J = zeros(3), zeros(3), zeros(3,3)
     jwalk, h = [0.3, 1.3, 0.1], 1e-6
