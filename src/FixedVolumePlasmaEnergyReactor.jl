@@ -122,7 +122,11 @@ function _fixed_volume_gas_temperature!(rhs::_FixedVolumePlasmaEnergyRHS, target
         energy, cv = _fixed_volume_heavy_energy!(rhs.thermo_workspace, r.mechanism, r.species_amounts, T)
         residual = energy-target
         correction = residual/cv
-        (abs(correction) <= 2.0^-47*T || hi-lo <= 2.0^-47*lo) && return T, cv
+        # Require an energy residual as well as a small bracket. A fit
+        # discontinuity can produce a narrow sign-changing bracket with no root.
+        energy_tolerance = 2.0^-47 * max(abs(target), abs(energy), cv*T)
+        abs(residual) <= energy_tolerance && return T, cv
+        hi-lo <= 2.0^-47*lo && break
         if residual > 0
             hi = T
         else
@@ -131,7 +135,7 @@ function _fixed_volume_gas_temperature!(rhs::_FixedVolumePlasmaEnergyRHS, target
         next = T-correction
         T = lo < next < hi ? next : lo+(hi-lo)/2
     end
-    error("heavy-species internal-energy inversion did not converge")
+    throw(DomainError(target, "no converged heavy-species internal-energy root in the thermo range"))
 end
 
 function (rhs::_FixedVolumePlasmaEnergyRHS)(du, u, p, t)
@@ -186,8 +190,9 @@ function reactor_properties(rhs::_FixedVolumePlasmaEnergyRHS, u)
     electron_energy, gas_internal_energy, inelastic_energy, wall_energy, absorbed_energy = u
     T, gas_heat_capacity = _fixed_volume_gas_temperature!(rhs, gas_internal_energy)
     Te = electron_energy/r.electron_heat_capacity
-    electron_amount = r.species_amounts[r.mechanism.electron_index]
-    heavy_amount = sum(r.species_amounts)-electron_amount
+    electron_index = r.mechanism.electron_index
+    electron_amount = r.species_amounts[electron_index]
+    heavy_amount = sum(r.species_amounts[k] for k in eachindex(r.species_amounts) if k != electron_index)
     P = R*(electron_amount*Te+heavy_amount*T)/r.volume
     electron_number = electron_amount*_EEDF_AVOGADRO_KMOL
     electron_number_density = electron_number/r.volume

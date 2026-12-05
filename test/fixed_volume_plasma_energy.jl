@@ -13,13 +13,19 @@ const CG = 1.5*KB*NG*VOLUME
 const RELAXATION = 2e-6
 const G = inv((inv(CE)+inv(CG))*RELAXATION)
 
-function fixed_volume_fixture(folder; variable_thermo=false)
+function fixed_volume_fixture(folder; variable_thermo=false, discontinuous_thermo=false)
     path, root = fixture(folder)
     for species in root["species"]
         if species["name"] in ("H","H+")
             coefficients = species["thermo"]["data"][1]
             coefficients[2] = variable_thermo ? 0.001 : 0.0
             coefficients[6] = variable_thermo ? -1000.0 : 0.0
+            if discontinuous_thermo
+                high = copy(coefficients)
+                high[6] += 100.0
+                species["thermo"]["temperature-ranges"] = [200.0,500.0,6000.0]
+                push!(species["thermo"]["data"],high)
+            end
         end
     end
     YAML.write_file(path,root)
@@ -141,6 +147,11 @@ end
         @test_throws ArgumentError FixedVolumePlasmaEnergyReactor(s;elastic_conductance=G,wall_power=Inf)
         invalid_power = FixedVolumePlasmaEnergyReactor(s;elastic_conductance=G,absorbed_power=t->-1.0)
         @test_throws ArgumentError reactor_rhs(invalid_power)(du_plus,reactor_state(invalid_power),nothing,0)
+        discontinuous = fixed_volume_fixture(folder;discontinuous_thermo=true)
+        gap = FixedVolumePlasmaEnergyReactor(discontinuous;volume=VOLUME,elastic_conductance=G)
+        in_gap = reactor_state(gap)
+        in_gap[2] = gas_amount*KB*(1.5*500+50)
+        @test_throws DomainError reactor_properties(gap,in_gap)
     end
 end
 
