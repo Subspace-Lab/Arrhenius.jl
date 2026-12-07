@@ -1,5 +1,5 @@
 "Species mole fractions, with species along rows and grid points along columns."
-function mole_fractions(f::AbstractPremixedFlame)
+function mole_fractions(f::Union{AbstractPremixedFlame,CounterflowDiffusionFlame})
     X = mass_fractions(f) ./ f.gas.MW
     X ./= sum(X;dims=1)
     return X
@@ -8,6 +8,11 @@ end
 "Mass density [kg/m³] at each grid point."
 density(f::AbstractPremixedFlame) = f.pressure .* vec(transpose(f.gas.MW)*mole_fractions(f)) ./ (R .* temperature(f))
 
+function density(f::CounterflowDiffusionFlame)
+    Y = @view f.state[2:f.gas.n_species+1,:]
+    return [_flame_density(f, 1000*f.state[1,j], @view(Y[:,j])).density for j in eachindex(f.grid)]
+end
+
 "Volumetric chemical heat release rate [W/m³], positive for heat release."
 function heat_release_rate(f::AbstractPremixedFlame)
     w = FlameWorkspace(f)
@@ -15,11 +20,89 @@ function heat_release_rate(f::AbstractPremixedFlame)
     return -vec(sum(w.h .* w.source;dims=1))
 end
 
+"""
+    strain_rate(f::CounterflowDiffusionFlame, definition=:max; fuel=nothing, oxidizer="O2", stoich=nothing)
+
+Return the axial strain rate [1/s]. Definitions accept strings or symbols.
+`:mean` uses the velocity drop divided by the domain width, including on
+shifted grids. `:max` takes the largest absolute axial velocity gradient.
+`:stoichiometric` interpolates that gradient at the fuel/oxidizer equivalence
+ratio of one. Supply a fuel species and, for oxidizers other than O2, the
+molar stoichiometric oxidizer-to-fuel ratio. If the composition crosses
+stoichiometry multiple times, the first fuel-to-oxidizer crossing is used
+when the endpoint ratios bracket one. As in NumPy's `np.interp(-1, -phi, z)`,
+`phi[1] <= 1` selects `z[1]` and otherwise `phi[end] >= 1` selects `z[end]`.
+
+`:potential_flow_fuel` and `:potential_flow_oxidizer` use the fuel-side
+pressure curvature and the indicated inlet density. Positive curvature
+raises a `DomainError`.
+"""
+function strain_rate(f::CounterflowDiffusionFlame, definition::Union{Symbol,AbstractString}=:max;
+        fuel=nothing, oxidizer="O2", stoich=nothing)
+    mode = Symbol(definition)
+    z = f.grid
+    if mode === :max
+        return _two_point_max_strain_rate(f, f.state)
+    elseif mode === :mean
+        v = velocity(f)
+        return (v[1] - v[end]) / (z[end] - z[1])
+    elseif mode in (:potential_flow_fuel, :potential_flow_oxidizer)
+        lam = first(pressure_curvature(f))
+        -lam >= 0 || throw(DomainError(lam, "potential-flow strain requires nonpositive pressure curvature"))
+        rho = density(f)
+        return sqrt(-lam / (mode === :potential_flow_fuel ? first(rho) : last(rho)))
+    elseif mode !== :stoichiometric
+        throw(ArgumentError("unknown strain-rate definition: $definition"))
+    end
+    isnothing(fuel) && throw(ArgumentError("stoichiometric strain requires a fuel species"))
+    names = f.gas.species_names
+    i_fuel = findfirst(==(String(fuel)), names)
+    i_ox = findfirst(==(String(oxidizer)), names)
+    isnothing(i_fuel) && throw(ArgumentError("unknown fuel species: $fuel"))
+    isnothing(i_ox) && throw(ArgumentError("unknown oxidizer species: $oxidizer"))
+    if isnothing(stoich)
+        String(oxidizer) == "O2" || throw(ArgumentError("specify stoich for oxidizers other than O2"))
+        stoich = 0.0
+        for (element, coefficient) in (("O", -0.5), ("H", 0.25), ("C", 1.0))
+            i = findfirst(==(element), f.gas.elements)
+            isnothing(i) || (stoich += coefficient * f.gas.ele_matrix[i,i_fuel])
+        end
+    end
+    stoich isa Real && isfinite(stoich) && stoich > 0 ||
+        throw(ArgumentError("stoich must be positive and finite"))
+    X = mole_fractions(f)
+    phi = @views X[i_fuel,:] .* stoich ./ max.(X[i_ox,:], 1e-20)
+    all(isfinite, phi) || throw(ArgumentError("stoichiometric strain rate requires finite equivalence-ratio profile"))
+    v = velocity(f)
+    # Cantera divides two unit-spacing gradients on a nonuniform grid.
+    function gradient(j)
+        lo, hi = max(j-1,1), min(j+1,length(z))
+        return (v[hi] - v[lo]) / (z[hi] - z[lo])
+    end
+    phi[1] <= 1 && return abs(gradient(1))
+    phi[end] >= 1 && return abs(gradient(length(z)))
+    r = findfirst(<=(1), phi)
+    isnothing(r) && throw(ArgumentError("no stoichiometric crossing in equivalence-ratio profile"))
+    l = r - 1
+    z_stoich = phi[r] == 1 ? z[r] : z[l] + (z[r]-z[l])/(phi[l]-phi[r])*(phi[l]-1)
+    slope = (gradient(r) - gradient(l)) / (z[r] - z[l])
+    return abs(gradient(l) + slope*(z_stoich-z[l]))
+end
+
 # Includes species order, chemistry, thermochemistry and transport fits. Display
 # without truncation provides a deterministic fingerprint within a Julia version.
 _flame_mechanism_signature(gas) = bytes2hex(SHA.sha256(repr(
     (gas.species_names,gas.MW,gas.thermo,gas.reaction,gas.trans);context=:limit=>false)))
 _flame_utf8(value) = collect(codeunits(string(value)))
+
+function _write_flame_csv(path, columns, data)
+    open(path,"w") do io
+        println(io,join(columns,","))
+        for row in eachrow(data)
+            println(io,join(row,","))
+        end
+    end
+end
 
 """
     save_flame(path, flame; overwrite=false, basis=:mass)
@@ -38,13 +121,8 @@ function save_flame(path::AbstractString,f::AbstractPremixedFlame;overwrite=fals
         fractions = basis == :mass ? mass_fractions(f) : mole_fractions(f)
         data = hcat(f.grid,velocity(f),temperature(f),density(f),heat_release_rate(f),transpose(fractions))
         prefix = basis == :mass ? "Y_" : "X_"
-        open(path,"w") do io
-            println(io,join(vcat(["z_m","velocity_m_s","temperature_K","density_kg_m3","heat_release_W_m3"],
-                prefix .* f.gas.species_names),","))
-            for row in eachrow(data)
-                println(io,join(row,","))
-            end
-        end
+        _write_flame_csv(path, vcat(["z_m","velocity_m_s","temperature_K","density_kg_m3","heat_release_W_m3"],
+            prefix .* f.gas.species_names), data)
     elseif extension == ".npz"
         arrays = Dict{String,Any}(
             "format_utf8"=>_flame_utf8("arrhenius-premixed-flame-v1"),
@@ -74,6 +152,45 @@ function save_flame(path::AbstractString,f::AbstractPremixedFlame;overwrite=fals
 end
 
 """
+    save_flame(path, f::CounterflowDiffusionFlame; overwrite=false, basis=:mass)
+
+Write a CSV table with the axial velocity, spread rate, pressure curvature,
+temperature, density, chemical heat release and species fractions, or an NPZ
+restart with the native state, inlet conditions and two-point control targets.
+"""
+function save_flame(path::AbstractString, f::CounterflowDiffusionFlame; overwrite=false, basis=:mass)
+    ispath(path) && !overwrite && throw(ArgumentError("output exists; use overwrite=true"))
+    basis in (:mass,:mole) || throw(ArgumentError("basis must be :mass or :mole"))
+    extension = lowercase(splitext(path)[2])
+    if extension == ".csv"
+        fractions = basis === :mass ? mass_fractions(f) : mole_fractions(f)
+        prefix = basis === :mass ? "Y_" : "X_"
+        columns = vcat(["z_m","velocity_m_s","spread_rate_1_s","pressure_curvature_Pa_per_m2",
+            "temperature_K","density_kg_m3","heat_release_W_m3"], prefix .* f.gas.species_names)
+        data = hcat(f.grid, velocity(f), spread_rate(f), pressure_curvature(f), temperature(f),
+            density(f), heat_release_rate(f), transpose(fractions))
+        _write_flame_csv(path, columns, data)
+    elseif extension == ".npz"
+        arrays = Dict{String,Any}(
+            "format_utf8"=>_flame_utf8("arrhenius-counterflow-diffusion-flame-v1"),
+            "mechanism_signature_utf8"=>_flame_utf8(_flame_mechanism_signature(f.gas)),
+            "julia_version_utf8"=>_flame_utf8(VERSION),
+            "species_names_utf8"=>_flame_utf8(join(f.gas.species_names,"\n")),
+            "grid"=>f.grid, "state"=>f.state, "fuel_Y"=>f.fuel_Y, "oxidizer_Y"=>f.oxidizer_Y,
+            "conditions"=>[f.pressure,f.fuel_temperature,f.oxidizer_temperature,f.fuel_mass_flux,f.oxidizer_mass_flux],
+            "transport_utf8"=>_flame_utf8(f.transport_model), "gradient_basis_utf8"=>_flame_utf8(f.flux_gradient_basis),
+            "soret"=>[Int(f.soret_enabled)], "dependent_species"=>[f.dependent_species], "anchor"=>[f.anchor],
+            "radiation"=>[Int(f.radiation_enabled),f.boundary_emissivities...])
+        isnothing(f.control_points) || (arrays["two_point_control"] = collect(f.control_points))
+        isempty(f.fixed_temperature) || (arrays["fixed_temperature"] = f.fixed_temperature)
+        npzwrite(path,arrays)
+    else
+        throw(ArgumentError("flame output extension must be .csv or .npz"))
+    end
+    return path
+end
+
+"""
     restore_flame!(flame, path)
 
 Restore a native `.npz` snapshot into a flame using the same mechanism and kind.
@@ -85,7 +202,7 @@ Older archives without a profile-grid policy restore `:full_knots`; missing
 spatial discretization retains historical finite-difference behavior. Invalid
 archives leave the destination unchanged.
 """
-function restore_flame!(f::AbstractPremixedFlame,path::AbstractString)
+function restore_flame!(f::Union{AbstractPremixedFlame,CounterflowDiffusionFlame},path::AbstractString)
     # Stage on a shallow shell sharing the immutable mechanism/transport inputs.
     # All mutable snapshot arrays are replaced before any profile/state mutation.
     staged = typeof(f)(ntuple(i->getfield(f,i),fieldcount(typeof(f)))...)
@@ -144,6 +261,90 @@ function _restore_flame_snapshot!(f::AbstractPremixedFlame,path::AbstractString)
         end
     end
     f.converged = norm(flame_residual!(similar(f.state),f),Inf) < 1e-8
+    return f
+end
+
+function _restore_flame_snapshot!(f::CounterflowDiffusionFlame, path::AbstractString)
+    a = npzread(path)
+    text(key) = String(vec(UInt8.(a[key])))
+    text("format_utf8") == "arrhenius-counterflow-diffusion-flame-v1" ||
+        throw(ArgumentError("unknown counterflow snapshot format"))
+    text("mechanism_signature_utf8") == _flame_mechanism_signature(f.gas) ||
+        throw(ArgumentError("snapshot mechanism fingerprint does not match"))
+    text("species_names_utf8") == join(f.gas.species_names,"\n") ||
+        throw(ArgumentError("snapshot species order does not match"))
+
+    z, u = a["grid"], a["state"]
+    n, N = f.gas.n_species, length(z)
+    z isa AbstractVector && N >= 5 && all(isfinite,z) && all(>(0),diff(z)) ||
+        throw(ArgumentError("invalid counterflow snapshot grid"))
+    controlled = haskey(a,"two_point_control")
+    size(u) == (n+4+controlled,N) || throw(DimensionMismatch("invalid counterflow snapshot state dimensions"))
+    all(t -> t > 0 && isfinite(1000.0*t), @view(u[1,:])) ||
+        throw(ArgumentError("snapshot temperatures must be positive and finite in kelvin"))
+    all(isfinite,u) || throw(ArgumentError("invalid counterflow snapshot state"))
+    for j in axes(u,2)
+        inverse_mw = sum(u[k+1,j]/f.gas.MW[k] for k in 1:n)
+        isfinite(inverse_mw) && inverse_mw > 0 || throw(ArgumentError("invalid mixture at grid point $j"))
+    end
+    for Y in (a["fuel_Y"],a["oxidizer_Y"])
+        size(Y) == (n,) && all(>=(0),Y) && isapprox(sum(Y),1;atol=1e-10) ||
+            throw(ArgumentError("invalid counterflow snapshot inlet composition"))
+    end
+    c = a["conditions"]
+    size(c) == (5,) && all(isfinite,c) && c[1]>0 && 200<=c[2]<=6000 && 200<=c[3]<=6000 &&
+        c[4]>0 && c[5]>0 || throw(ArgumentError("invalid counterflow snapshot inlet conditions"))
+    f.grid, f.state = z, u
+    f.pressure, f.fuel_temperature, f.oxidizer_temperature, f.fuel_mass_flux, f.oxidizer_mass_flux = c
+    f.fuel_Y, f.oxidizer_Y = a["fuel_Y"], a["oxidizer_Y"]
+
+    f.control_points = nothing
+    if controlled
+        ctrl = a["two_point_control"]
+        size(ctrl) == (4,) && z[1]<ctrl[1]<ctrl[3]<z[end] && ctrl[1] in z && ctrl[3] in z &&
+            200<=ctrl[2]<=6000 && 200<=ctrl[4]<=6000 && ctrl[2]>c[2] && ctrl[4]>c[3] ||
+            throw(ArgumentError("invalid two-point control coordinates or temperatures"))
+        f.control_points = Tuple(ctrl)
+    end
+    fixed = get(a,"fixed_temperature",Float64[])
+    fixed isa AbstractVector && (isempty(fixed) || (!controlled && length(fixed)==N &&
+        all(t->isfinite(t) && t>0, fixed))) || throw(ArgumentError("invalid fixed temperature profile"))
+    f.fixed_temperature = fixed
+    anchor, dep = only(a["anchor"]), only(a["dependent_species"])
+    isinteger(anchor) && 1<=anchor<=N && isinteger(dep) && 1<=dep<=n ||
+        throw(ArgumentError("invalid snapshot anchor or dependent species"))
+    f.anchor, f.dependent_species = Int(anchor), Int(dep)
+
+    f.transport_model, f.flux_gradient_basis = Symbol(text("transport_utf8")), Symbol(text("gradient_basis_utf8"))
+    f.transport_model in (:mixture_averaged,:multicomponent) && f.flux_gradient_basis in (:mole,:mass) ||
+        throw(ArgumentError("invalid snapshot transport settings"))
+    soret = only(a["soret"])
+    soret in (0,1) || throw(ArgumentError("invalid snapshot Soret flag"))
+    f.soret_enabled = Bool(soret)
+    if f.soret_enabled || f.transport_model === :multicomponent
+        data = f.multicomponent_data
+        !isnothing(data) && data.species_names == f.gas.species_names && data.molecular_weights ≈ f.gas.MW ||
+            throw(ArgumentError("matching multicomponent data required on destination flame"))
+    end
+    rad = a["radiation"]
+    size(rad) == (3,) && rad[1] in (0,1) || throw(ArgumentError("invalid snapshot radiation settings"))
+    set_radiation!(f,Bool(rad[1]); boundary_emissivities=(rad[2],rad[3]))
+
+    # The staged flame owns its workspace and is a separate key for per-flame stats.
+    w, r = CounterflowWorkspace(f), similar(f.state)
+    counterflow_residual!(r,f,f.state,w)
+    tol = 1e-8  # steady tolerance used by _counterflow_newton!
+    if !controlled
+        f.converged = norm(r,Inf) < tol
+    elseif !_counterflow_constraints_converged(f,r,tol,w)
+        f.converged = false
+    elseif norm(r,Inf) < tol
+        f.converged = true  # Every residual scale is at least one.
+    else
+        J = _counterflow_jacobian!(f,f.state,w,r)
+        scales = _counterflow_residual_scales!(similar(r),J,f.state,2*size(r,1)-1)
+        f.converged = all(i->abs(r[i])<=tol*scales[i],eachindex(r))
+    end
     return f
 end
 
@@ -310,4 +511,4 @@ function set_initial_guess!(f::AbstractPremixedFlame, table::NamedTuple)
     return f
 end
 
-export density, heat_release_rate, save_flame, restore_flame!, read_flame_csv, set_initial_guess!
+export density, heat_release_rate, strain_rate, save_flame, restore_flame!, read_flame_csv, set_initial_guess!

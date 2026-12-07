@@ -1,6 +1,30 @@
 # Counterflow flame continuation
 
-Counterflow flames support two fixed-grid continuation drivers. For diffusion flames, `two_point_control!` follows Cantera's flame-control method by lowering the temperatures at two interior flame locations while solving for both inlet mass fluxes. It returns each control temperature, decrement, peak temperature, peak strain rate, inlet flux pair, state, and solve time. The default control spacing and temperature-decrement adaptation follow Cantera's `diffusion_flame_continuation.py` example. Pass `temperature_decrement_schedule` to replay a recorded schedule, or set `initial_time_step` to tune Arrhenius' transient startup for difficult correction steps. Grid refinement is disabled during the trace. This API is specific to `CounterflowDiffusionFlame`; pseudo-arclength remains available for diffusion and premixed counterflow flames. See `example/flames/counterflow_two_point_control.jl` for a runnable example.
+For diffusion flames, `two_point_control!` follows the burning and unstable branches by lowering the temperature at two interior locations and solving for both inlet mass fluxes. Start from a converged flame with control disabled. Each accepted point stores its own grid, state, control coordinates and indices, inlet fluxes, peak temperature, maximum strain rate, temperature decrement, and solve time.
+
+```julia
+points = two_point_control!(flame; refine_grid=true, ratio=4.0,
+    slope=0.1, curve=0.2, prune=0.05, max_points=5000)
+last_point = last(points)
+z_left = last_point.grid[last_point.left_control_index]
+```
+
+The grid stays fixed by default. With `refine_grid=true`, each solve can insert and prune nodes while preserving the two control coordinates. Choose `temperature_decrement_schedule` to replay a recorded schedule, or set `initial_time_step` to tune transient startup. On a failed correction, the driver restores the previous accepted grid and state before trying a smaller temperature decrement. A grid-size limit error propagates to the caller.
+
+## Strain, extinction and restart
+
+`strain_rate(flame)` gives the maximum absolute axial velocity gradient in s⁻¹. The `:mean` definition divides the inlet velocity drop by `z[end] - z[1]`, so shifting the grid origin preserves the result. The two potential-flow definitions, `:potential_flow_fuel` and `:potential_flow_oxidizer`, use the pressure curvature at the fuel inlet and density at the named inlet. They raise `DomainError` for positive curvature. Use `strain_rate(flame, :stoichiometric; fuel="H2")` for the absolute gradient at the stoichiometric surface. With O₂ as oxidizer, the molar ratio is `n_C + n_H/4 - n_O/2`, using the fuel's atom counts for elements present in the mechanism. Absent elements contribute zero, which gives Cantera's formula for any oxygen-containing gas. With another oxidizer, specify the oxidizer species and its molar stoichiometric ratio to the fuel.
+
+`scale_counterflow_flame!` adjusts an uncontrolled solution as an initial guess for a new strain or pressure. Call `solve!(flame; auto=false)` after scaling to follow the branch through extinction. A custom `interrupt` can inspect the current accepted state, including during automatic recovery. Its argument counts evaluations within the solve. Throw a custom exception to stop with the last accepted state available for inspection.
+
+```julia
+save_flame("branch.npz", flame; overwrite=true)
+restore_flame!(flame, "branch.npz")
+```
+
+NPZ preserves the native state, grid, inlet conditions, transport settings, and any active control coordinates and temperatures. Continue a restored controlled flame with `solve!` after selecting the next targets. For profile output, `save_flame("branch.csv", flame; basis=:mole)` writes mole fractions, density and heat release alongside the flow variables.
+
+For a fixed-grid H₂/O₂ trace, run `example/flames/counterflow_two_point_control.jl`. The runnable examples `example/flames/diffusion_flame_extinction.jl` and `example/flames/diffusion_flame_batch.jl` take a mechanism path. Both reproduce the inlet conditions and similarity scaling in the Cantera H₂/O₂ examples. The extinction sweep warns when a hot iterate fails to converge and uses it to initialize the next strain step. It reports diagnostics from the last converged burning solution. From the repository root, pass `test/data/cantera_flux_gradient_mass/h2o2.yaml` for the stock mechanism and its transport sidecar. [Fiala and Sattelmayer (2014)](https://doi.org/10.1155/2014/484372).
 
 ## Pseudo-arclength continuation
 

@@ -668,10 +668,19 @@ end
     return _cantera_flame_velocity_bounds()./velocity_scale
 end
 
+@inline function _counterflow_interrupt!(interrupt,eval_count)
+    if interrupt !== nothing
+        eval_count[]+=1
+        interrupt(eval_count[])
+    end
+    return nothing
+end
+
 function _counterflow_newton!(f,w;previous=nothing,dt=Inf,maxiters=0,tolerance=1e-8,loglevel=0,
         analytic=true,iterations=Ref(0),skip_dependent_transient=false,
         transient_update! = _counterflow_transient_update!,
-        newton_options=NewtonPolicyOptions(),step_trace=nothing)
+        newton_options=NewtonPolicyOptions(),step_trace=nothing,interrupt=nothing,eval_count=nothing)
+    interrupt !== nothing && isnothing(eval_count) && (eval_count = Ref(0))
     newton_options=_newton_policy(newton_options,newton_options.cantera_compatible)
     use_cantera_step_bounds = newton_options.step_bounds === :cantera
     weighted_steady = newton_options.steady_convergence === :weighted_step
@@ -701,6 +710,7 @@ function _counterflow_newton!(f,w;previous=nothing,dt=Inf,maxiters=0,tolerance=1
         iterations[]=iteration
         _counterflow_stats(f).newton_iterations+=1; COUNTERFLOW_STATS.newton_iterations+=1
         if !residual_valid
+            _counterflow_interrupt!(interrupt,eval_count)
             counterflow_residual!(r,f,u,w;previous,dt)
         end
         residual_valid = false
@@ -755,6 +765,7 @@ function _counterflow_newton!(f,w;previous=nothing,dt=Inf,maxiters=0,tolerance=1
                 high=1e20/_counterflow_Lscale
             end
             if correction_enabled
+                # The native auxiliary oxidizer flux is a nonnegative magnitude.
                 k==n+2 && (low=0.)
                 k==size(u,1)-2 && (low=-1e-5/_counterflow_Vscale)
             end
@@ -763,6 +774,7 @@ function _counterflow_newton!(f,w;previous=nothing,dt=Inf,maxiters=0,tolerance=1
         end
         if !weighted_steady && step_converged && alpha==1 && _flame_policy_correction_norm(step,weights,f,newton_options)<1
             u .+= step
+            _counterflow_interrupt!(interrupt,eval_count)
             return true
         end
         step_merit=_flame_policy_correction_norm(step,weights,f,newton_options)
@@ -800,7 +812,9 @@ function _counterflow_newton!(f,w;previous=nothing,dt=Inf,maxiters=0,tolerance=1
                 loglevel>2 && println("    backtrack ",backtrack," alpha=",alpha,
                     " trial_merit=",isfinite(trial_merit) ? trial_merit : -1.0)
                 if contracts
-                    u .= trial; accepted=true; break
+                    u .= trial
+                    _counterflow_interrupt!(interrupt,eval_count)
+                    accepted=true; break
                 end
                 alpha/=damping_factor
             end
@@ -848,6 +862,7 @@ function _counterflow_newton!(f,w;previous=nothing,dt=Inf,maxiters=0,tolerance=1
         end
         correction_enabled && trial_merit<1 && (w.jac_age=21)
     end
+    _counterflow_interrupt!(interrupt,eval_count)
     counterflow_residual!(r,f,u,w;previous,dt)
     return weighted_converged && _counterflow_constraints_converged(f,r,tolerance,w)
 end
@@ -856,7 +871,7 @@ function _counterflow_steady!(f;max_time_steps=800,timestep=Ref(_COUNTERFLOW_INI
         growth_factor=1.5,growth_strategy=:fixed_growth,step_callback=nothing,analytic=true,
         newton_maxiters=0,transient_newton_maxiters=0,
         skip_dependent_transient=false,transient_update! = _counterflow_transient_update!,
-        newton_options=NewtonPolicyOptions())
+        newton_options=NewtonPolicyOptions(),interrupt=nothing,eval_count=nothing)
     newton_options=_newton_policy(newton_options,newton_options.cantera_compatible)
     # One entry in both the flame's own stats and the family global.
     owned=_counterflow_stats(f)
@@ -868,7 +883,7 @@ function _counterflow_steady!(f;max_time_steps=800,timestep=Ref(_COUNTERFLOW_INI
     t0=time()
     converged=_counterflow_steady_impl!(f;max_time_steps,timestep,loglevel,
         growth_factor,growth_strategy,step_callback,analytic,newton_maxiters,
-        transient_newton_maxiters,skip_dependent_transient,transient_update!,newton_options)
+        transient_newton_maxiters,skip_dependent_transient,transient_update!,newton_options,interrupt,eval_count)
     for (s,snap) in zip(objs,snaps)
         push!(s.calls,(length(f.grid),timestep[],s.newton_iterations-snap[1],
             s.jacobians-snap[2],s.time_steps-snap[3],s.time_step_failures-snap[4],
@@ -919,14 +934,15 @@ function _counterflow_steady_impl!(f;max_time_steps=800,timestep=Ref(_COUNTERFLO
         growth_factor=1.5,growth_strategy=:fixed_growth,step_callback=nothing,analytic=true,
         newton_maxiters=0,transient_newton_maxiters=0,
         skip_dependent_transient=false,transient_update! = _counterflow_transient_update!,
-        newton_options=NewtonPolicyOptions())
+        newton_options=NewtonPolicyOptions(),interrupt=nothing,eval_count=nothing)
+    interrupt !== nothing && isnothing(eval_count) && (eval_count = Ref(0))
     w=CounterflowWorkspace(f)
     cs=_counterflow_stats(f)
     # A failed steady trial must not replace the pseudo-time state; Cantera
     # writes trials to a separate vector (SteadyStateSystem::solve).
     checkpoint=copy(f.state)
     _counterflow_newton!(f,w;loglevel,analytic,maxiters=newton_maxiters,
-        skip_dependent_transient,transient_update!,newton_options) && return true
+        skip_dependent_transient,transient_update!,newton_options,interrupt,eval_count) && return true
     cs.steady_failures+=1; COUNTERFLOW_STATS.steady_failures+=1
     copyto!(f.state,checkpoint)
     dt=timestep[]; iterations=Ref(0); growth_residual=similar(f.state)
@@ -941,7 +957,7 @@ function _counterflow_steady_impl!(f;max_time_steps=800,timestep=Ref(_COUNTERFLO
         previous=copy(f.state)
         j0=w.jac_evals
         if _counterflow_newton!(f,w;previous,dt,analytic,iterations,
-                maxiters=transient_newton_maxiters,skip_dependent_transient,transient_update!,newton_options)
+                maxiters=transient_newton_maxiters,skip_dependent_transient,transient_update!,newton_options,interrupt,eval_count)
             cs.time_steps+=1; COUNTERFLOW_STATS.time_steps+=1
             failures=0
             # Cantera grows dt only when the step evaluated no Jacobian
@@ -962,7 +978,7 @@ function _counterflow_steady_impl!(f;max_time_steps=800,timestep=Ref(_COUNTERFLO
                 loglevel>0 && println("Counterflow transient ",successful_steps," dt=",dt)
                 copyto!(checkpoint,f.state)
                 _counterflow_newton!(f,w;loglevel,analytic,maxiters=newton_maxiters,
-                    skip_dependent_transient,transient_update!,newton_options) && return true
+                    skip_dependent_transient,transient_update!,newton_options,interrupt,eval_count) && return true
                 copyto!(f.state,checkpoint)
                 successful_steps=0
                 failures=0
@@ -1001,6 +1017,11 @@ function _counterflow_reset_species!(u,n)
     return u
 end
 
+function _check_counterflow_refine_criteria(ratio,slope,curve,prune)
+    isfinite(ratio) && ratio>1 && 0<slope<=1 && 0<curve<=1 || throw(ArgumentError("invalid refinement criteria"))
+    isfinite(prune) && prune<=min(slope,curve) || throw(ArgumentError("invalid pruning criterion"))
+end
+
 function _counterflow_reset!(f,grid)
     initialized=CounterflowDiffusionFlame(f.gas;
         fuel=mole_fractions(f.gas,f.fuel_Y;basis=:mass),
@@ -1025,6 +1046,13 @@ automatic reinitialization; call `set_two_point_control!` to choose new targets.
 Time-step controls (`time_step_growth_factor`, `time_step_growth_strategy`,
 `time_step_callback`, `time_step_regrid`, `jacobian_mode`) are as for premixed flames.
 
+Pass `interrupt=count -> ...` to inspect the current flame state from the first
+Newton evaluation through time stepping, automatic recovery and refinement.
+The count starts at one for each solve and advances on current-state evaluations
+and accepted updates. Trial and finite-difference states are excluded. The
+callback's return value is ignored. Throw a custom exception to stop the solve
+with the current state in `f.state` and `f.converged == false`.
+
 Diffusion solves evolve every species equation at interior nodes and enforce
 species closure only at the boundary excess species, matching Cantera's
 algebraic-row handling. The Nakamura diffusion case is substantially more
@@ -1038,11 +1066,10 @@ function solve!(f::CounterflowDiffusionFlame;refine_grid=true,ratio=4.,slope=.2,
         max_points=1200,max_time_steps=800,loglevel=0,
         initial_time_step=_COUNTERFLOW_INITIAL_TIME_STEP,auto=true,
         time_step_growth_factor=1.5,time_step_growth_strategy=:fixed_growth,
-        time_step_callback=nothing,time_step_regrid=0,jacobian_mode=:auto,
+        time_step_callback=nothing,time_step_regrid=0,jacobian_mode=:auto,interrupt=nothing,
         _transient_update! = _counterflow_transient_update!,
         newton_options=nothing,cantera_compatible::Bool=false)
-    isfinite(ratio) && ratio>1 && 0<slope<=1 && 0<curve<=1 || throw(ArgumentError("invalid refinement criteria"))
-    isfinite(prune) && prune<=min(slope,curve) || throw(ArgumentError("invalid pruning criterion"))
+    _check_counterflow_refine_criteria(ratio,slope,curve,prune)
     isfinite(initial_time_step) && initial_time_step>0 || throw(ArgumentError("positive finite initial time step required"))
     cantera_compatible && (jacobian_mode = :auto)
     _check_timestep_controls(time_step_growth_factor,time_step_growth_strategy,time_step_regrid,jacobian_mode)
@@ -1053,7 +1080,8 @@ function solve!(f::CounterflowDiffusionFlame;refine_grid=true,ratio=4.,slope=.2,
         max_time_steps,loglevel,initial_time_step,time_step_growth_factor,
         time_step_growth_strategy,time_step_callback,time_step_regrid)
     controls=(;growth_factor=time_step_growth_factor,growth_strategy=time_step_growth_strategy,
-        step_callback=time_step_callback,analytic=jacobian_mode!==:finite_difference,newton_options)
+        step_callback=time_step_callback,analytic=jacobian_mode!==:finite_difference,newton_options,
+        interrupt,eval_count=isnothing(interrupt) ? nothing : Ref(0))
     timestep=Ref(Float64(initial_time_step))
     steady!(flow)=_counterflow_steady!(flow;max_time_steps,timestep,loglevel,controls...,
         newton_maxiters=newton_options.counterflow_steady_maxiters,
@@ -1088,8 +1116,11 @@ function solve!(f::CounterflowDiffusionFlame;refine_grid=true,ratio=4.,slope=.2,
             _counterflow_reset!(f,copy(f.grid))
             f.fixed_temperature=temperature(f)
             timestep[]=initial_time_step
-            success=steady!(f)
-            empty!(f.fixed_temperature)
+            success=try
+                steady!(f)
+            finally
+                empty!(f.fixed_temperature)
+            end
             if success
                 timestep[]=initial_time_step
                 success=steady!(f)
