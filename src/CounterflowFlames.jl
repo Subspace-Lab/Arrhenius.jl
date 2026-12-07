@@ -648,14 +648,17 @@ end
 
 @inline function _cantera_counterflow_state_bounds(f,u,j,k)
     n=f.gas.n_species
+    im=size(u,1); iv=im-2; il=im-1
     if k==1
         return _cantera_flame_temperature_bounds(f)
     elseif k<=n+1
         return _cantera_flame_species_bounds()
-    elseif k==n+2
+    elseif k==iv
         return (-1e20/_counterflow_Vscale,1e20/_counterflow_Vscale)
-    elseif k==n+3
+    elseif k==il
         return (-1e20/_counterflow_Lscale,1e20/_counterflow_Lscale)
+    elseif k!=im
+        return (-1e20,1e20) # auxiliary oxidizer flux under two-point control
     end
     inv_molecular_weight=0.0
     @inbounds for m in 1:n
@@ -754,7 +757,6 @@ function _counterflow_newton!(f,w;previous=nothing,dt=Inf,maxiters=0,tolerance=1
             if correction_enabled
                 k==n+2 && (low=0.)
                 k==size(u,1)-2 && (low=-1e-5/_counterflow_Vscale)
-                use_cantera_step_bounds && k==n+2 && (low=-1e-5/_counterflow_Vscale)
             end
             within_bounds &= low<=u[k,j]<=high
             alpha=min(alpha,_counterflow_bound_fraction(u[k,j],step[k,j],low,high))
