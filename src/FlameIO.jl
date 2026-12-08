@@ -210,6 +210,7 @@ function restore_flame!(f::Union{AbstractPremixedFlame,CounterflowDiffusionFlame
     for name in fieldnames(typeof(f))
         setfield!(f,name,getfield(staged,name))
     end
+    f isa CounterflowDiffusionFlame && _invalidate_counterflow_jacobian!(f)
     return f
 end
 

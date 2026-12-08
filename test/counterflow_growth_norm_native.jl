@@ -192,10 +192,16 @@ mutable struct CounterflowBudgetFixture
     steady_calls::Int
 end
 mutable struct CounterflowBudgetWorkspace
+    properties::NamedTuple
+    jac_valid::Bool
+    jac_age::Int
+    jac_dt::Float64
     jac_evals::Int
     source_gradient::Matrix{Float64}
+    scratch::Arrhenius._CounterflowScratch
 end
-Arrhenius.CounterflowWorkspace(::CounterflowBudgetFixture)=CounterflowBudgetWorkspace(0,zeros(0,1))
+Arrhenius._counterflow_workspace(f::CounterflowBudgetFixture)=CounterflowBudgetWorkspace(
+    (rate_caches=(),),false,0,Inf,0,zeros(0,1),Arrhenius._CounterflowScratch(f.state))
 function Arrhenius._counterflow_newton!(f::CounterflowBudgetFixture,w;previous=nothing,kwargs...)
     if previous===nothing
         f.steady_calls+=1
@@ -215,6 +221,7 @@ mutable struct BoundRefreshWorkspace
     jac_dt::Float64
     jac_valid::Bool
     jac_evals::Int
+    scratch::Arrhenius._CounterflowScratch
 end
 mutable struct BoundRefreshNewtonFixture
     state::Matrix{Float64}
@@ -247,7 +254,7 @@ end
         band[15,k]=1
     end
     _,pivots=LinearAlgebra.LAPACK.gbtrf!(7,7,4,band)
-    w=BoundRefreshWorkspace(copy(band),copy(band),pivots,2,Inf,true,0)
+    w=BoundRefreshWorkspace(copy(band),copy(band),pivots,2,Inf,true,0,Arrhenius._CounterflowScratch(state))
     @test !Arrhenius._counterflow_newton!(f,w;maxiters=4)
     @test w.jac_evals==1
     @test w.jac_age==1 # retry ended on the fresh Jacobian
@@ -267,7 +274,7 @@ end
         band[15,k]=1
     end
     _,pivots=LinearAlgebra.LAPACK.gbtrf!(7,7,4,band)
-    w=BoundRefreshWorkspace(copy(band),copy(band),pivots,0,Inf,false,0)
+    w=BoundRefreshWorkspace(copy(band),copy(band),pivots,0,Inf,false,0,Arrhenius._CounterflowScratch(state))
     @test Arrhenius._counterflow_bound_fraction(state[2,1],-1.0,lower,1.00001)<0
     @test !Arrhenius._counterflow_newton!(f,w;maxiters=1)
     @test f.residual_calls==1 # initial residual only; no damped trial was evaluated
@@ -302,15 +309,6 @@ struct AlgebraicNewtonFixture
     control_points::Nothing
     dependent_species::Int
 end
-mutable struct AlgebraicNewtonWorkspace
-    band::Matrix{Float64}
-    jacobian::Matrix{Float64}
-    pivots::Vector{LinearAlgebra.BlasInt}
-    jac_age::Int
-    jac_dt::Float64
-    jac_valid::Bool
-    jac_evals::Int
-end
 function Arrhenius.counterflow_residual!(r,f::AlgebraicNewtonFixture,u,w;kwargs...)
     fill!(r,0); r[end,1]=1e-6
     return r
@@ -325,7 +323,8 @@ end
 @testset "weighted counterflow fallback preserves algebraic constraints" begin
     state=ones(4,1); state[1]=3
     f=AlgebraicNewtonFixture(state,(n_species=0,),nothing,1)
-    w=AlgebraicNewtonWorkspace(zeros(22,4),zeros(22,4),LinearAlgebra.BlasInt[],21,Inf,false,0)
+    w=BoundRefreshWorkspace(zeros(22,4),zeros(22,4),LinearAlgebra.BlasInt[],21,Inf,false,0,
+        Arrhenius._CounterflowScratch(state))
     # One accepted damped step has correction norm <1; its algebraic mass
     # residual remains1e-6 >1e-8, so maxiters fallback must return failure.
     @test !Arrhenius._counterflow_newton!(f,w;maxiters=1)

@@ -190,6 +190,7 @@ function heat_release_rate(f::Union{AbstractPremixedCounterflow,CounterflowDiffu
     return [-dot(@view(properties.h[:,j]),@view(properties.source[:,j])) for j in eachindex(f.grid)]
 end
 CounterflowWorkspace(f::AbstractPremixedCounterflow)=CounterflowWorkspace(f.flow)
+_counterflow_workspace(f::AbstractPremixedCounterflow)=_counterflow_workspace(f.flow)
 extinct(f::AbstractPremixedCounterflow)=maximum(temperature(f))-f.fuel_temperature<10
 extinct(f::ImpingingJet)=maximum(temperature(f))-max(f.fuel_temperature,f.oxidizer_temperature)<10
 

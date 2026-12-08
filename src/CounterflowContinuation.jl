@@ -170,7 +170,8 @@ function two_point_control!(f::CounterflowDiffusionFlame; max_steps=1000,
         unstable_control_spacing=.95, strain_rate_tol=.1,
         temperature_decrement_schedule=nothing,refine_grid::Bool=false,
         ratio=4.,slope=.1,curve=.2,prune=.05,max_points=1200,interrupt=nothing,
-        max_consecutive_errors=3, max_time_steps=100, initial_time_step=1.0e-5, loglevel=0)
+        max_consecutive_errors=3, max_time_steps=100, initial_time_step=1.0e-5, loglevel=0,
+        newton_options=nothing,cantera_compatible::Bool=false)
     (f.converged && isnothing(f.control_points)) ||
         throw(ArgumentError("two-point continuation requires a converged flame with control disabled"))
     max_steps>=1 && max_consecutive_errors>=1 ||
@@ -209,6 +210,7 @@ function two_point_control!(f::CounterflowDiffusionFlame; max_steps=1000,
         saved_grid=copy(f.grid); saved_anchor=f.anchor
         saved_mf=f.fuel_mass_flux; saved_mo=f.oxidizer_mass_flux; saved_converged=f.converged
         function restore_step!()
+            _invalidate_counterflow_jacobian!(f)
             f.grid=saved_grid; f.anchor=saved_anchor
             f.state=saved_state; f.control_points=saved_control
             f.fuel_mass_flux=saved_mf; f.oxidizer_mass_flux=saved_mo; f.converged=saved_converged
@@ -222,7 +224,7 @@ function two_point_control!(f::CounterflowDiffusionFlame; max_steps=1000,
             end
             t0=time_ns()
             solve!(f;refine_grid,refinement...,auto=false,max_time_steps,initial_time_step,loglevel,
-                interrupt=solver_interrupt)
+                interrupt=solver_interrupt,newton_options,cantera_compatible)
             elapsed=(time_ns()-t0)/1e9
             left_index=findfirst(==(ctrl[1]),f.grid)
             right_index=findfirst(==(ctrl[3]),f.grid)
@@ -483,40 +485,45 @@ end
 
 function _continuation_tangent!(f, w, work, s, u, p, parameter, weights, qscale;
         analytic, fluxbase, direction)
-    (; r, fp, z) = work
-    bw = 2size(u,1)-1
-    _counterflow_jacobian!(f, u, w, r; analytic)
-    s.jacobian_evals += 1
-    factor = _continuation_factor!(w, bw, length(u))
-    isnothing(factor) && error("initial continuation tangent has a singular Jacobian even after shifting")
-    piv, shifted = factor
-    _continuation_fp!(fp, r, f, w, u, p, parameter, fluxbase)
-    copyto!(z, vec(fp))
-    LinearAlgebra.LAPACK.gbtrs!('N', bw, bw, length(u), w.band, piv, z)
-    s.linear_solves += 1
-    tp = Float64(direction)
-    if shifted || !all(isfinite,z) || norm(z,Inf) > 1e8*max(1.0,norm(fp,Inf))
-        # At a fold dp may vanish. Orient the homogeneous tangent by a state
-        # row instead of fixing dp, which would leave a singular bordered system.
-        c = vec(work.cu)
-        if all(isfinite,z) && norm(z) > 0
-            c .= (-direction/norm(z)) .* z
+    try
+        (; r, fp, z) = work
+        bw = 2size(u,1)-1
+        _counterflow_jacobian!(f, u, w, r; analytic)
+        s.jacobian_evals += 1
+        factor = _continuation_factor!(w, bw, length(u))
+        isnothing(factor) && error("initial continuation tangent has a singular Jacobian even after shifting")
+        piv, shifted = factor
+        _continuation_fp!(fp, r, f, w, u, p, parameter, fluxbase)
+        copyto!(z, vec(fp))
+        LinearAlgebra.LAPACK.gbtrs!('N', bw, bw, length(u), w.band, piv, z)
+        s.linear_solves += 1
+        tp = Float64(direction)
+        if shifted || !all(isfinite,z) || norm(z,Inf) > 1e8*max(1.0,norm(fp,Inf))
+            # At a fold dp may vanish. Orient the homogeneous tangent by a state
+            # row instead of fixing dp, which would leave a singular bordered system.
+            c = vec(work.cu)
+            if all(isfinite,z) && norm(z) > 0
+                c .= (-direction/norm(z)) .* z
+            else
+                fill!(c, inv(sqrt(length(c))))
+            end
+            fill!(r, 0)
+            tp = _continuation_deflated_step!(s, work, w, piv, bw, vec(r), 0.0, 1.0)
+            du = reshape(copy(work.rhs), size(u))
+            if !iszero(tp) && sign(tp) != direction
+                du .*= -1
+                tp = -tp
+            end
         else
-            fill!(c, inv(sqrt(length(c))))
+            du = reshape(-direction .* z, size(u))
         end
-        fill!(r, 0)
-        tp = _continuation_deflated_step!(s, work, w, piv, bw, vec(r), 0.0, 1.0)
-        du = reshape(copy(work.rhs), size(u))
-        if !iszero(tp) && sign(tp) != direction
-            du .*= -1
-            tp = -tp
-        end
-    else
-        du = reshape(-direction .* z, size(u))
+        nt = sqrt(sum(abs2, du ./ weights) + (tp/qscale)^2)
+        du ./= nt
+        return du, tp/nt
+    finally
+        # Continuation may have factored a diagonally shifted band.
+        w.jac_valid=false
     end
-    nt = sqrt(sum(abs2, du ./ weights) + (tp/qscale)^2)
-    du ./= nt
-    return du, tp/nt
 end
 
 _continuation_base(f) = f isa CounterflowDiffusionFlame ? f : f.flow
@@ -585,6 +592,7 @@ function restore_continuation_checkpoint!(f,path::AbstractString)
     pressure=only(a["pressure"]); mf=only(a["fuel_mass_flux"]); mo=only(a["oxidizer_mass_flux"])
     (isfinite(pressure)&&pressure>0&&isfinite(mf)&&mf>0&&isfinite(mo)&&mo>=0) || throw(ArgumentError("invalid checkpoint flame parameters"))
     b.grid=z; b.state=u; b.pressure=pressure; b.fuel_mass_flux=mf; b.oxidizer_mass_flux=mo; b.converged=true
+    _invalidate_counterflow_jacobian!(b)
     return (parameter=param,parameter_value=Float64(p),tangent_state=tu,tangent_parameter=Float64(tp),
         arclength=Float64(arc),next_step=Float64(step),min_ds=Float64(mind),max_ds=Float64(maxd),
         parameter_scale=Float64(qs),state_scale=Float64(ss),inlet_flux_base=fb)
@@ -647,7 +655,7 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
     maxd=Float64(isnothing(max_ds) ? (isnothing(saved) ? 2step : saved.max_ds) : max_ds)
     isfinite(step) && 0<mind<=step<=maxd || throw(ArgumentError("require 0<min_ds<=ds<=max_ds"))
     weights=ss .* [max(.05*maximum(abs,@view(u0[k,:])),1e-7) for k in axes(u0,1)]
-    w = CounterflowWorkspace(f)
+    w = _counterflow_workspace(f)
     work = _continuation_workspace(u0)
     stats = _ContinuationStats(termination_reason=:error)
     pts = CounterflowContinuationPoint[]
@@ -709,6 +717,7 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
         end
         stats.termination_reason = reason
     finally
+        w.jac_valid=false
         _continuation_set_parameter!(f, parameter, p0, baseparam)
         f.state .= u0
         f.converged = true
@@ -734,6 +743,7 @@ function scale_counterflow_flame!(f::CounterflowDiffusionFlame; strain_factor=1.
         throw(ArgumentError("strain and pressure factors must be positive and finite"))
     isnothing(f.control_points) && size(f.state, 1) == f.gas.n_species + 4 ||
         throw(ArgumentError("similarity scaling requires an uncontrolled diffusion flame"))
+    _invalidate_counterflow_jacobian!(f)
     flux_factor = sqrt(s) * r^(5/4)
     f.grid .*= s^(-1/2) * r^(-5/4)
     f.pressure *= r

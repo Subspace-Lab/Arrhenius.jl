@@ -1821,6 +1821,7 @@ function _refine_flame!(f; ratio=3.,slope=.06,curve=.12,prune=0.,max_points=1000
             push!(columns,midpoint)
         end
     end
+    f isa CounterflowDiffusionFlame && _invalidate_counterflow_jacobian!(f)
     f.grid = newz
     f.state = reduce(hcat,columns)
     f.anchor = findfirst(==(anchor_z),newz)
