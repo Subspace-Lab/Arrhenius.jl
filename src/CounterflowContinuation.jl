@@ -138,7 +138,7 @@ function _bordered_solve_chan_dbe!(x, ab, lu_band, piv, kl, ku, f, b, c, d, g, w
     return dp
 end
 
-"""One fixed-grid solution produced by Cantera-style two-point control."""
+"""One solution produced by two-point control, with its grid and control-node indices."""
 struct TwoPointControlPoint
     control_temperature::Float64
     temperature_decrement::Float64
@@ -151,20 +151,25 @@ struct TwoPointControlPoint
     left_control_index::Int
     right_control_index::Int
     control_points::NTuple{4,Float64}
+    grid::Vector{Float64}
 end
 
 """Trace a counterflow diffusion flame with Cantera's two-point temperature schedule.
 
 At every step, choose control locations from the first/last crossing of the
 current relative temperature, lower the selected temperatures by the current
-decrement, and solve without grid refinement. The initial schedule and
-decrement adaptation follow Cantera's diffusion_flame_continuation example.
+decrement, and solve on the current grid. Set `refine_grid=true` to adapt the
+grid at each step using `ratio`, `slope`, `curve`, `prune` and `max_points`.
+The default refinement criteria and temperature schedule follow Cantera's
+diffusion_flame_continuation example. A failed step restores the last accepted
+flame. A grid-size limit or an exception from `interrupt` then propagates.
 """
 function two_point_control!(f::CounterflowDiffusionFlame; max_steps=1000,
         initial_temperature_decrement=20., max_temperature_decrement=100.,
         target_delta_Tmax=20., initial_control_spacing=.6,
         unstable_control_spacing=.95, strain_rate_tol=.1,
-        temperature_decrement_schedule=nothing,
+        temperature_decrement_schedule=nothing,refine_grid::Bool=false,
+        ratio=4.,slope=.1,curve=.2,prune=.05,max_points=1200,interrupt=nothing,
         max_consecutive_errors=3, max_time_steps=100, initial_time_step=1.0e-5, loglevel=0)
     (f.converged && isnothing(f.control_points)) ||
         throw(ArgumentError("two-point continuation requires a converged flame with control disabled"))
@@ -178,7 +183,20 @@ function two_point_control!(f::CounterflowDiffusionFlame; max_steps=1000,
     schedule=isnothing(temperature_decrement_schedule) ? nothing : Float64.(temperature_decrement_schedule)
     isnothing(schedule) || all(x->isfinite(x)&&x>0,schedule) ||
         throw(ArgumentError("temperature_decrement_schedule must contain positive finite values"))
-    curve=TwoPointControlPoint[]
+    if refine_grid
+        _check_counterflow_refine_criteria(ratio,slope,curve,prune)
+    end
+    refinement=refine_grid ? (;ratio,slope,curve,prune,max_points) : (;)
+    points=TwoPointControlPoint[]
+    # A caller may throw even an ordinary solver exception to request a stop.
+    in_interrupt=Ref(false)
+    function checked_interrupt(count)
+        in_interrupt[]=true
+        interrupt(count)
+        in_interrupt[]=false
+        return nothing
+    end
+    solver_interrupt=isnothing(interrupt) ? nothing : checked_interrupt
     step=min(Float64(initial_temperature_decrement),Float64(max_temperature_decrement))
     Tmax_old=maximum(temperature(f)); amax=_two_point_max_strain_rate(f,f.state)
     strain=amax; errors=0
@@ -188,26 +206,32 @@ function two_point_control!(f::CounterflowDiffusionFlame; max_steps=1000,
         spacing=strain>.98amax ? initial_control_spacing : unstable_control_spacing
         target=minimum(temperature(f))+spacing*(maximum(temperature(f))-minimum(temperature(f)))
         saved_state=copy(f.state); saved_control=f.control_points
+        saved_grid=copy(f.grid); saved_anchor=f.anchor
         saved_mf=f.fuel_mass_flux; saved_mo=f.oxidizer_mass_flux; saved_converged=f.converged
+        function restore_step!()
+            f.grid=saved_grid; f.anchor=saved_anchor
+            f.state=saved_state; f.control_points=saved_control
+            f.fuel_mass_flux=saved_mf; f.oxidizer_mass_flux=saved_mo; f.converged=saved_converged
+        end
         try
             set_two_point_control!(f;temperature=target,decrement=step)
             ctrl=f.control_points
-            left_index=findfirst(==(ctrl[1]),f.grid)
-            right_index=findfirst(==(ctrl[3]),f.grid)
-            (!isnothing(left_index) && !isnothing(right_index)) ||
-                error("two-point control coordinates must lie on the fixed grid")
             if ctrl[2]<f.fuel_temperature+100 || ctrl[4]<f.oxidizer_temperature+100
-                f.state=saved_state; f.control_points=saved_control
-                f.fuel_mass_flux=saved_mf; f.oxidizer_mass_flux=saved_mo; f.converged=saved_converged
+                restore_step!()
                 break
             end
             t0=time_ns()
-            solve!(f;refine_grid=false,auto=false,max_time_steps,initial_time_step,loglevel)
+            solve!(f;refine_grid,refinement...,auto=false,max_time_steps,initial_time_step,loglevel,
+                interrupt=solver_interrupt)
             elapsed=(time_ns()-t0)/1e9
+            left_index=findfirst(==(ctrl[1]),f.grid)
+            right_index=findfirst(==(ctrl[3]),f.grid)
+            (!isnothing(left_index) && !isnothing(right_index)) ||
+                error("two-point control coordinates must remain on the grid")
             Tmax=maximum(temperature(f)); strain=_two_point_max_strain_rate(f,f.state)
-            push!(curve,TwoPointControlPoint(target,step,Tmax,strain,
+            push!(points,TwoPointControlPoint(target,step,Tmax,strain,
                 f.fuel_mass_flux,f.oxidizer_mass_flux,copy(f.state),elapsed,
-                left_index,right_index,ctrl))
+                left_index,right_index,ctrl,copy(f.grid)))
             errors=0
             delta=abs(Tmax-Tmax_old)
             if isnothing(schedule)
@@ -220,19 +244,26 @@ function two_point_control!(f::CounterflowDiffusionFlame; max_steps=1000,
             amax=max(strain,amax); Tmax_old=Tmax
             loglevel>0 && println("two-point step $i: Tmax=$Tmax K strain=$strain 1/s dT=$step K")
         catch err
-            f.state=saved_state; f.control_points=saved_control
-            f.fuel_mass_flux=saved_mf; f.oxidizer_mass_flux=saved_mo; f.converged=saved_converged
+            failed_grid_size=length(f.grid)
+            restore_step!()
+            in_interrupt[] && rethrow()
+            # Only the solver's convergence failures warrant a smaller decrement.
+            # Refinement overflow and invalid input must reach the caller.
+            recoverable=_flame_recoverable_factorization_error(err) ||
+                (err isa ErrorException && err.msg in ("native counterflow continuation solver did not converge",
+                    "native counterflow solver failed on $failed_grid_size points","counterflow refinement did not finish"))
+            recoverable || rethrow()
             strain/amax<strain_rate_tol && break
             if !isnothing(schedule)
                 loglevel>0 && println("two-point scheduled step $i failed at target=$target K dT=$step K: ",sprint(showerror,err))
-                rethrow(err)
+                rethrow()
             end
             step*=.7; errors+=1
             loglevel>0 && println("two-point step $i failed: ",sprint(showerror,err),"; retry dT=$step K")
             errors>=max_consecutive_errors && break
         end
     end
-    return curve
+    return points
 end
 
 function _two_point_max_strain_rate(f::CounterflowDiffusionFlame,u)
@@ -687,4 +718,33 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
     end
     return pts
 end
+"""
+    scale_counterflow_flame!(flame; strain_factor=1.0, pressure_factor=1.0)
+
+Scale an uncontrolled diffusion flame as an initial guess for the next solve.
+The Fiala–Sattelmayer similarity rules preserve temperature and composition
+while changing the domain width, both inlet mass fluxes, spread rate, pressure
+curvature and axial mass flux. The pressure scaling assumes strain ∝ pressure³ᐟ².
+See [Fiala and Sattelmayer (2014)](https://doi.org/10.1155/2014/484372).
+"""
+function scale_counterflow_flame!(f::CounterflowDiffusionFlame; strain_factor=1.0,
+        pressure_factor=1.0)
+    s, r = Float64(strain_factor), Float64(pressure_factor)
+    all(x -> isfinite(x) && x > 0, (s, r)) ||
+        throw(ArgumentError("strain and pressure factors must be positive and finite"))
+    isnothing(f.control_points) && size(f.state, 1) == f.gas.n_species + 4 ||
+        throw(ArgumentError("similarity scaling requires an uncontrolled diffusion flame"))
+    flux_factor = sqrt(s) * r^(5/4)
+    f.grid .*= s^(-1/2) * r^(-5/4)
+    f.pressure *= r
+    f.fuel_mass_flux *= flux_factor
+    f.oxidizer_mass_flux *= flux_factor
+    @views f.state[end, :] .*= flux_factor
+    @views f.state[end-2, :] .*= s * r^(3/2)
+    @views f.state[end-1, :] .*= s^2 * r^4
+    f.converged = false
+    return f
+end
+
+export scale_counterflow_flame!
 export continuation_stats, CounterflowContinuationPoint, TwoPointControlPoint, pseudo_arclength!, two_point_control!, save_continuation_checkpoint, restore_continuation_checkpoint!
