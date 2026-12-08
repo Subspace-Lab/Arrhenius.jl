@@ -82,13 +82,56 @@ using Test, Arrhenius, NPZ, LinearAlgebra
                 @test_throws ArgumentError save_flame(path,f)
             end
             saved = npzread(path)
-            # Resume from both copies and compare the next control step.
+            # Resume two restored copies of the same physical state.
+            restore_flame!(f,path)
             for flame in (f,dest)
                 set_two_point_control!(flame;temperature=0.8maximum(temperature(flame)),decrement=1.)
                 solve!(flame;refine_grid=false,auto=false)
             end
             @test f.control_points == dest.control_points && f.state == dest.state
             @test f.fuel_mass_flux == dest.fuel_mass_flux && f.oxidizer_mass_flux == dest.oxidizer_mass_flux
+
+            @testset "restart with a warm destination" begin
+                source, warm, cold = deepcopy(f), deepcopy(f), deepcopy(f)
+                options = (;refine_grid=false, auto=false, cantera_compatible=true)
+                function advance!(flame, decrement)
+                    zl, tl, zr, tr = flame.control_points
+                    flame.control_points = (zl,tl-decrement,zr,tr-decrement)
+                    solve!(flame;options...)
+                end
+                # Different states and targets on the same grid have the same
+                # structural fingerprint, so restore must explicitly discard the LU.
+                advance!(source,0.05)
+                advance!(warm,0.15)
+                sw = Arrhenius._counterflow_workspace(source)
+                dw = Arrhenius._counterflow_workspace(warm)
+                @test sw.jac_valid && dw.jac_valid
+                save_flame(joinpath(dir,"warm.csv"),source)
+                @test_throws ArgumentError save_flame(path,source)
+                @test_throws SystemError save_flame(joinpath(dir,"absent","flame.npz"),source)
+                @test sw.jac_valid
+                invalid = joinpath(dir,"invalid-warm.npz")
+                npzwrite(invalid,merge(saved,Dict("soret"=>[2])))
+                @test_throws ArgumentError restore_flame!(warm,invalid)
+                @test dw.jac_valid
+
+                restart = joinpath(dir,"warm.npz")
+                save_flame(restart,source)
+                @test sw.jac_valid
+                restore_flame!(warm,restart)
+                @test !dw.jac_valid
+                restore_flame!(cold,restart)
+                for flame in (source,warm,cold)
+                    advance!(flame,0.05)
+                end
+                @test solver_stats(source).jacobians == 0
+                @test solver_stats(cold).jacobians > 0
+                @test reinterpret(UInt64,warm.state) == reinterpret(UInt64,cold.state)
+                @test warm.fuel_mass_flux === cold.fuel_mass_flux
+                @test warm.oxidizer_mass_flux === cold.oxidizer_mass_flux
+                @test solver_stats(warm).jacobians == solver_stats(cold).jacobians
+                @test solver_stats(warm).newton_iterations == solver_stats(cold).newton_iterations
+            end
 
             for basis in (:mass,:mole)
                 csv = joinpath(dir,"$basis.csv")

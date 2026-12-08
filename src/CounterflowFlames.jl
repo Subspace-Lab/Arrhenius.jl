@@ -327,6 +327,7 @@ mutable struct CounterflowWorkspace{F}
     excess_left::Int
     excess_right::Int
     scratch::_CounterflowScratch
+    jac_fingerprint::Union{Nothing,UInt}
 end
 _counterflow_property_adapter(f) = _CounterflowPropertyAdapter(f.gas,f.grid,f.transport_model,
     f.multicomponent_data,f.soret_enabled,f.flux_gradient_basis)
@@ -339,7 +340,7 @@ function CounterflowWorkspace(f::CounterflowDiffusionFlame)
         _ConservativeFlameDerivatives(f.gas,N),zeros(n,n+1),
         zeros(6B-2,B*N),LinearAlgebra.BlasInt[],0,Inf,false,0,
         argmax(@view f.state[2:n+1,1]),argmax(@view f.state[2:n+1,N]),
-        _CounterflowScratch(f.state))
+        _CounterflowScratch(f.state),nothing)
 end
 
 # The lock protects lookup, recency and eviction. Each flame has one active solve
@@ -376,6 +377,32 @@ function _counterflow_workspace(f::CounterflowDiffusionFlame)
         end
         return w
     end
+end
+
+# Target temperatures only change the right-hand side. Moving a control node
+# changes which equation occupies that row. Hash every grid/profile entry so
+# in-place changes are visible even on long grids.
+_counterflow_values_hash(xs)=foldl((h,x)->hash(x,h),xs;init=UInt(0))
+function _counterflow_jacobian_fingerprint(f,analytic)
+    ctrl=f.control_points
+    coords=isnothing(ctrl) ? nothing : (ctrl[1],ctrl[3])
+    # Radiative loss depends on both inlet temperatures at emitting boundaries.
+    # Inlet mass fluxes enter the boundary residual only as right-hand sides.
+    return hash((size(f.state),length(f.grid),_counterflow_values_hash(f.grid),
+        f.pressure,f.fuel_temperature,f.oxidizer_temperature,
+        f.transport_model,f.soret_enabled,f.flux_gradient_basis,
+        objectid(f.multicomponent_data),f.dependent_species,f.anchor,
+        f.radiation_enabled,f.boundary_emissivities,isempty(f.fixed_temperature),
+        _counterflow_values_hash(f.fixed_temperature),coords,analytic,objectid(f.gas),
+        _counterflow_values_hash(f.fuel_Y),_counterflow_values_hash(f.oxidizer_Y)))
+end
+
+function _invalidate_counterflow_jacobian!(f::CounterflowDiffusionFlame)
+    lock(_COUNTERFLOW_WORKSPACES_LOCK) do
+        w=get(_COUNTERFLOW_WORKSPACES,f,nothing)
+        isnothing(w) || (w.jac_valid=false)
+    end
+    return nothing
 end
 
 # Solve diagnostics: resettable counters comparing solver work against
@@ -783,8 +810,8 @@ function _counterflow_newton!(f,w;previous=nothing,dt=Inf,maxiters=0,tolerance=1
     (; r,trial,rt,correction,trial_correction,residual_scales)=w.scratch
     n=f.gas.n_species; bandwidth=2*size(u,1)-1
     correction_enabled=!isnothing(f.control_points)
-    # Two-point-control solves certify convergence on a fresh Jacobian.
-    correction_enabled && (w.jac_age=21)
+    # Native two-point certification still requires a fresh Jacobian.
+    correction_enabled && !weighted_steady && (w.jac_age=21)
     # Pseudo-time steps end on Cantera's weighted-correction criterion.
     step_converged=previous!==nothing
     weights=_flame_correction_weights(f,u,previous!==nothing,newton_options)
@@ -833,6 +860,7 @@ function _counterflow_newton!(f,w;previous=nothing,dt=Inf,maxiters=0,tolerance=1
             _flame_solve_correction!(correction,w.band,w.pivots,vec(r),bandwidth)
             reshape(correction,size(u))
         catch e
+            weighted_steady && (w.jac_valid=false)
             e isa SingularException || rethrow()
             return false
         end
@@ -947,9 +975,12 @@ function _counterflow_newton!(f,w;previous=nothing,dt=Inf,maxiters=0,tolerance=1
         copyto!(r, rt)
         residual_valid = true
         if weighted_steady
-            _cantera_damped_step_converged(accepted,trial_merit) && return true
+            if _cantera_damped_step_converged(accepted,trial_merit)
+                previous===nothing && (w.jac_age=0)
+                return true
+            end
         end
-        correction_enabled && trial_merit<1 && (w.jac_age=21)
+        correction_enabled && !weighted_steady && trial_merit<1 && (w.jac_age=21)
     end
     _counterflow_interrupt!(interrupt,eval_count)
     counterflow_residual!(r,f,u,w;previous,dt,stats=cs)
@@ -1019,14 +1050,34 @@ function _counterflow_growth_residual!(r,f::CounterflowDiffusionFlame,x,w;previo
     return r
 end
 
-function _counterflow_steady_impl!(f;max_time_steps=800,timestep=Ref(_COUNTERFLOW_INITIAL_TIME_STEP),loglevel=0,
+# Only a successfully completed steady solve can publish its factors. Check
+# the old dt before resetting it: an early residual exit can leave a transient
+# factor in the workspace without ever solving the steady linear system.
+function _counterflow_steady_impl!(f;analytic=true,
+        transient_update! = _counterflow_transient_update!,newton_options=NewtonPolicyOptions(),kwargs...)
+    w=_counterflow_workspace(f)
+    policy=_newton_policy(newton_options,newton_options.cantera_compatible)
+    reuse=policy.steady_convergence===:weighted_step
+    key=f isa CounterflowDiffusionFlame && reuse && transient_update! === _counterflow_transient_update! ?
+        _counterflow_jacobian_fingerprint(f,analytic) : nothing
+    w.jac_valid &= key!==nothing && key===w.jac_fingerprint && w.jac_dt==Inf
+    w.jac_age=0; w.jac_dt=Inf; w.jac_evals=0
+    converged=false
+    try
+        converged=_counterflow_steady_iterations!(f,w;analytic,transient_update!,newton_options=policy,kwargs...)
+        return converged
+    finally
+        w.jac_valid &= converged && key!==nothing && w.jac_dt==Inf
+        w isa CounterflowWorkspace && (w.jac_fingerprint=w.jac_valid ? key : nothing)
+    end
+end
+
+function _counterflow_steady_iterations!(f,w;max_time_steps=800,timestep=Ref(_COUNTERFLOW_INITIAL_TIME_STEP),loglevel=0,
         growth_factor=1.5,growth_strategy=:fixed_growth,step_callback=nothing,analytic=true,
         newton_maxiters=0,transient_newton_maxiters=0,
         skip_dependent_transient=false,transient_update! = _counterflow_transient_update!,
         newton_options=NewtonPolicyOptions(),interrupt=nothing,eval_count=nothing)
     interrupt !== nothing && isnothing(eval_count) && (eval_count = Ref(0))
-    w=_counterflow_workspace(f)
-    w.jac_valid=false; w.jac_age=0; w.jac_dt=Inf; w.jac_evals=0
     # A mechanism's rate coefficients can be edited between solves at the
     # same temperature. Start with the same cold rate cache as a new workspace.
     for cache in w.properties.rate_caches
@@ -1119,6 +1170,7 @@ function _check_counterflow_refine_criteria(ratio,slope,curve,prune)
 end
 
 function _counterflow_reset!(f,grid)
+    _invalidate_counterflow_jacobian!(f)
     initialized=CounterflowDiffusionFlame(f.gas;
         fuel=mole_fractions(f.gas,f.fuel_Y;basis=:mass),
         oxidizer=mole_fractions(f.gas,f.oxidizer_Y;basis=:mass),
@@ -1157,8 +1209,22 @@ See `audit.md` and `verify.md` for source references and measured validation.
 `:residual_ratio` growth is supported for this diffusion kind only among the
 counterflow kinds; premixed, twin-premixed, and stagnation require Cantera
 boundary-residual parity before using it.
+
+The eight most recently used diffusion flames can retain a workspace. The cache
+checks object identity for reaction and multicomponent transport data. Edits
+inside these objects can affect reuse and convergence rate. Residual evaluations
+still use the current model and the usual convergence criteria.
 """
-function solve!(f::CounterflowDiffusionFlame;refine_grid=true,ratio=4.,slope=.2,curve=.3,prune=0.,
+function solve!(f::CounterflowDiffusionFlame;kwargs...)
+    try
+        return _solve_counterflow_diffusion!(f;kwargs...)
+    catch
+        _invalidate_counterflow_jacobian!(f)
+        rethrow()
+    end
+end
+
+function _solve_counterflow_diffusion!(f::CounterflowDiffusionFlame;refine_grid=true,ratio=4.,slope=.2,curve=.3,prune=0.,
         max_points=1200,max_time_steps=800,loglevel=0,
         initial_time_step=_COUNTERFLOW_INITIAL_TIME_STEP,auto=true,
         time_step_growth_factor=1.5,time_step_growth_strategy=:fixed_growth,
