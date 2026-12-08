@@ -290,6 +290,21 @@ struct _CounterflowPropertyAdapter{G} <: AbstractPremixedFlame
     soret_enabled::Bool
     flux_gradient_basis::Symbol
 end
+struct _CounterflowScratch
+    r::Matrix{Float64}
+    trial::Matrix{Float64}
+    rt::Matrix{Float64}
+    correction::Vector{Float64}
+    trial_correction::Vector{Float64}
+    residual_scales::Vector{Float64}
+    growth_residual::Matrix{Float64}
+    checkpoint::Matrix{Float64}
+    previous::Matrix{Float64}
+end
+_CounterflowScratch(u) = _CounterflowScratch(similar(u),similar(u),similar(u),
+    Vector{Float64}(undef,length(u)),Vector{Float64}(undef,length(u)),
+    Vector{Float64}(undef,length(u)),similar(u),similar(u),similar(u))
+
 mutable struct CounterflowWorkspace{F}
     properties::F
     viscosity::Vector{Float64}
@@ -311,17 +326,56 @@ mutable struct CounterflowWorkspace{F}
     jac_evals::Int
     excess_left::Int
     excess_right::Int
+    scratch::_CounterflowScratch
 end
+_counterflow_property_adapter(f) = _CounterflowPropertyAdapter(f.gas,f.grid,f.transport_model,
+    f.multicomponent_data,f.soret_enabled,f.flux_gradient_basis)
 function CounterflowWorkspace(f::CounterflowDiffusionFlame)
-    adapter=_CounterflowPropertyAdapter(f.gas,f.grid,f.transport_model,
-        f.multicomponent_data,f.soret_enabled,f.flux_gradient_basis)
+    adapter=_counterflow_property_adapter(f)
     B,N=size(f.state)
     n=f.gas.n_species
     return CounterflowWorkspace(FlameWorkspace(adapter),zeros(N-1),zeros(6B-2,B*N),
         zeros(B,N),zeros(B,N),zeros(N),zeros(N),zeros(N),
         _ConservativeFlameDerivatives(f.gas,N),zeros(n,n+1),
         zeros(6B-2,B*N),LinearAlgebra.BlasInt[],0,Inf,false,0,
-        argmax(@view f.state[2:n+1,1]),argmax(@view f.state[2:n+1,N]))
+        argmax(@view f.state[2:n+1,1]),argmax(@view f.state[2:n+1,N]),
+        _CounterflowScratch(f.state))
+end
+
+# The lock protects lookup, recency and eviction. Each flame has one active solve
+# at a time. Neither its workspace nor the recency list holds the flame alive.
+const _COUNTERFLOW_WORKSPACE_CACHE_LIMIT=8
+const _COUNTERFLOW_WORKSPACE_RECENCY=WeakRef[]
+const _COUNTERFLOW_WORKSPACES=WeakKeyDict{CounterflowDiffusionFlame,CounterflowWorkspace}()
+const _COUNTERFLOW_WORKSPACES_LOCK=ReentrantLock()
+function _counterflow_workspace(f::CounterflowDiffusionFlame)
+    lock(_COUNTERFLOW_WORKSPACES_LOCK) do
+        w=get(_COUNTERFLOW_WORKSPACES,f,nothing)
+        # scale_counterflow_flame! mutates grid coordinates in place. Properties
+        # read f.grid live, so only the Jacobian, not the buffers, needs rebuilding.
+        if isnothing(w) || size(w.residual_perturbed)!=size(f.state) ||
+                !_flame_workspace_matches(w.properties,_counterflow_property_adapter(f))
+            w=CounterflowWorkspace(f)
+            _COUNTERFLOW_WORKSPACES[f]=w
+        end
+        recent=_COUNTERFLOW_WORKSPACE_RECENCY
+        if isempty(recent) || last(recent).value !== f
+            index=findfirst(ref->ref.value === f,recent)
+            if isnothing(index)
+                filter!(ref->!isnothing(ref.value),recent)
+                if length(recent)==_COUNTERFLOW_WORKSPACE_CACHE_LIMIT
+                    oldest=popfirst!(recent).value
+                    isnothing(oldest) || delete!(_COUNTERFLOW_WORKSPACES,oldest)
+                end
+                push!(recent,WeakRef(f))
+            else
+                ref=recent[index]
+                deleteat!(recent,index)
+                push!(recent,ref)
+            end
+        end
+        return w
+    end
 end
 
 # Solve diagnostics: resettable counters comparing solver work against
@@ -390,17 +444,25 @@ function reset!(s::CounterflowStats)
     return s
 end
 
-"Evaluate continuity, radial momentum, pressure curvature, species and energy."
+"""
+Evaluate continuity, radial momentum, pressure curvature, species and energy.
+With `update_properties=false`, use the workspace's existing thermochemistry,
+transport and radiative heat loss. These must match the supplied temperature and
+composition. Residual counting and the `update_excess` option still apply.
+"""
 function counterflow_residual!(residual,f::CounterflowDiffusionFlame,u=f.state,
         w=CounterflowWorkspace(f);previous=nothing,dt=Inf,update_transport=true,
-        nodes=eachindex(f.grid),freeze_source=false,update_excess=nodes==eachindex(f.grid))
-    _counterflow_stats(f).residual_evals+=1; COUNTERFLOW_STATS.residual_evals+=1
+        nodes=eachindex(f.grid),freeze_source=false,update_excess=nodes==eachindex(f.grid),
+        update_properties=true,stats=_counterflow_stats(f))
+    stats.residual_evals+=1; COUNTERFLOW_STATS.residual_evals+=1
     p=w.properties
     # Mixture-averaged face viscosities come from the same transport evaluation.
     shared_viscosity=f.transport_model==:mixture_averaged
-    _flame_properties!(p,f,u;update_transport,nodes,freeze_source,
-        viscosity=shared_viscosity ? w.viscosity : nothing)
-    _counterflow_radiation!(w.radiative_heat_loss,w.planck_absorption,f,u,p.X)
+    if update_properties
+        _flame_properties!(p,f,u;update_transport,nodes,freeze_source,
+            viscosity=shared_viscosity ? w.viscosity : nothing)
+        _counterflow_radiation!(w.radiative_heat_loss,w.planck_absorption,f,u,p.X)
+    end
     n,N=f.gas.n_species,length(f.grid)
     if update_excess
         w.excess_left=argmax(@view u[2:n+1,1])
@@ -416,7 +478,7 @@ function counterflow_residual!(residual,f::CounterflowDiffusionFlame,u=f.state,
         (isnothing(jl) || isnothing(jr)) &&
             error("two-point control coordinates are not on the current grid")
     end
-    if update_transport && !shared_viscosity
+    if update_properties && update_transport && !shared_viscosity
         for j in 1:N-1
             Tmid=500*(u[1,j]+u[1,j+1])
             for k in 1:n
@@ -511,22 +573,16 @@ end
 # Catalytic walls add surface kinetics and keep the full finite-difference Jacobian.
 _counterflow_hybrid_chemistry(f)=(f isa CounterflowDiffusionFlame || f isa AbstractPremixedCounterflow) &&
     !(f isa CatalyticImpingingJet)
-function _counterflow_jacobian!(f,u,w,r;previous=nothing,dt=Inf,analytic=true)
+function _counterflow_probe_columns!(f,u,w,r,components;previous,dt,hybrid,update_properties,restore,stats)
     B,N=size(u); kl=ku=2B-1
-    fill!(w.band,0)
-    w.perturbed .= u
     p=w.properties
-    hybrid=analytic && _counterflow_hybrid_chemistry(f)
-    saved=(copy(p.X),copy(p.rho),copy(p.cp),copy(p.h),copy(p.source))
-    for k in 1:B, color in 1:3
+    for k in components, color in 1:3
         for j in color:3:N
             w.steps[j]=1e-7*max(abs(u[k,j]),k==1 ? .1 : k<=f.gas.n_species+1 ? 1e-5 : .01)
             w.perturbed[k,j]=u[k,j]+w.steps[j]
         end
-        hybrid ? counterflow_residual!(w.residual_perturbed,f,w.perturbed,w;
-                previous,dt,update_transport=false,nodes=color:3:N,freeze_source=true,update_excess=false) :
-            counterflow_residual!(w.residual_perturbed,f,w.perturbed,w;
-                previous,dt,update_transport=false,nodes=color:3:N,update_excess=false)
+        counterflow_residual!(w.residual_perturbed,f,w.perturbed,w;previous,dt,
+            update_transport=false,nodes=color:3:N,freeze_source=hybrid,update_excess=false,update_properties,stats)
         for j in color:3:N
             column=(j-1)*B+k
             for jj in max(1,j-1):min(N,j+1),kk in 1:B
@@ -534,8 +590,42 @@ function _counterflow_jacobian!(f,u,w,r;previous=nothing,dt=Inf,analytic=true)
                 w.band[kl+ku+1+row-column,column]=(w.residual_perturbed[kk,jj]-r[kk,jj])/w.steps[j]
             end
             w.perturbed[k,j]=u[k,j]
+            if restore
+                p.rho[j]=p.base_rho[j]
+                @views begin
+                    copyto!(p.X[:,j],p.base_X[:,j])
+                    copyto!(p.cp[:,j],p.base_cp[:,j])
+                    copyto!(p.h[:,j],p.base_h[:,j])
+                    copyto!(p.source[:,j],p.base_source[:,j])
+                end
+            end
         end
-        p.X .= saved[1]; p.rho .= saved[2]; p.cp .= saved[3]; p.h .= saved[4]; p.source .= saved[5]
+    end
+end
+
+# On entry r, w.properties (including flux and transport), w.viscosity and
+# w.radiative_heat_loss must come from a residual evaluation at unperturbed u.
+# An accepted Newton trial supplies that evaluation when its residual is reused.
+function _counterflow_jacobian!(f,u,w,r;previous=nothing,dt=Inf,analytic=true)
+    B=size(u,1); n=f.gas.n_species
+    fill!(w.band,0)
+    copyto!(w.perturbed,u)
+    p=w.properties
+    hybrid=analytic && _counterflow_hybrid_chemistry(f)
+    stats=solver_stats(f)::CounterflowStats  # unwraps premixed and catalytic flows
+    skip_properties=f isa CounterflowDiffusionFlame
+    _counterflow_probe_columns!(f,u,w,r,n+2:B;previous,dt,hybrid,
+        update_properties=!skip_properties,restore=false,stats)
+
+    copyto!(p.base_X,p.X); copyto!(p.base_rho,p.rho)
+    copyto!(p.base_cp,p.cp); copyto!(p.base_h,p.h); copyto!(p.base_source,p.source)
+    _counterflow_probe_columns!(f,u,w,r,1:n+1;previous,dt,hybrid,
+        update_properties=true,restore=true,stats)
+    if skip_properties
+        # The final species color rewrites every face. Restore the base face
+        # flux and radiation once for consecutive builds and recursive FD fallback.
+        _flame_properties!(p,f,u;update_transport=false,nodes=1:0)
+        _counterflow_radiation!(w.radiative_heat_loss,w.planck_absorption,f,u,p.X)
     end
     hybrid && (_counterflow_chemistry_jacobian!(f,u,w) ||
         (_counterflow_stats(f).fd_jacobians+=1; COUNTERFLOW_STATS.fd_jacobians+=1;
@@ -689,7 +779,8 @@ function _counterflow_newton!(f,w;previous=nothing,dt=Inf,maxiters=0,tolerance=1
     damping_trials = newton_options.damping_trials::Int
     damping_factor = newton_options.damping_factor::Float64
     jacobian_reevaluations = newton_options.jacobian_reevaluations::Int
-    u=f.state; r=similar(u); trial=similar(u); rt=similar(u)
+    u=f.state
+    (; r,trial,rt,correction,trial_correction,residual_scales)=w.scratch
     n=f.gas.n_species; bandwidth=2*size(u,1)-1
     correction_enabled=!isnothing(f.control_points)
     # Two-point-control solves certify convergence on a fresh Jacobian.
@@ -697,21 +788,19 @@ function _counterflow_newton!(f,w;previous=nothing,dt=Inf,maxiters=0,tolerance=1
     # Pseudo-time steps end on Cantera's weighted-correction criterion.
     step_converged=previous!==nothing
     weights=_flame_correction_weights(f,u,previous!==nothing,newton_options)
-    correction=Vector{Float64}(undef,length(u))
-    trial_correction=Vector{Float64}(undef,length(u))
-    residual_scales=correction_enabled ? Vector{Float64}(undef,length(u)) : Float64[]
     residual_valid = false
     weighted_converged=false
     reevals=0
-    _counterflow_stats(f).newton_calls+=1; COUNTERFLOW_STATS.newton_calls+=1
+    cs=_counterflow_stats(f)::CounterflowStats
+    cs.newton_calls+=1; COUNTERFLOW_STATS.newton_calls+=1
     iteration = 0
     while _counterflow_newton_continues(maxiters, iteration)
         iteration += 1
         iterations[]=iteration
-        _counterflow_stats(f).newton_iterations+=1; COUNTERFLOW_STATS.newton_iterations+=1
+        cs.newton_iterations+=1; COUNTERFLOW_STATS.newton_iterations+=1
         if !residual_valid
             _counterflow_interrupt!(interrupt,eval_count)
-            counterflow_residual!(r,f,u,w;previous,dt)
+            counterflow_residual!(r,f,u,w;previous,dt,stats=cs)
         end
         residual_valid = false
         residualnorm=norm(r,Inf)
@@ -728,7 +817,7 @@ function _counterflow_newton!(f,w;previous=nothing,dt=Inf,maxiters=0,tolerance=1
             if refresh
                 J=_counterflow_jacobian!(f,u,w,r;previous,dt,analytic)
                 w.jac_evals+=1
-                _counterflow_stats(f).jacobians+=1; COUNTERFLOW_STATS.jacobians+=1
+                cs.jacobians+=1; COUNTERFLOW_STATS.jacobians+=1
                 copyto!(w.jacobian,w.band)
                 correction_enabled && _counterflow_residual_scales!(residual_scales,J,u,bandwidth)
                 _,w.pivots=LinearAlgebra.LAPACK.gbtrf!(bandwidth,bandwidth,length(u),J)
@@ -795,7 +884,7 @@ function _counterflow_newton!(f,w;previous=nothing,dt=Inf,maxiters=0,tolerance=1
             # stiff trace species.
             for backtrack in 1:damping_trials
                 @. trial=u+alpha*step
-                counterflow_residual!(rt,f,trial,w;previous,dt,update_excess=false)
+                counterflow_residual!(rt,f,trial,w;previous,dt,update_excess=false,stats=cs)
                 contracts=false
                 if all(isfinite,rt)
                     # Cantera accepts a damping when the next weighted correction
@@ -863,7 +952,7 @@ function _counterflow_newton!(f,w;previous=nothing,dt=Inf,maxiters=0,tolerance=1
         correction_enabled && trial_merit<1 && (w.jac_age=21)
     end
     _counterflow_interrupt!(interrupt,eval_count)
-    counterflow_residual!(r,f,u,w;previous,dt)
+    counterflow_residual!(r,f,u,w;previous,dt,stats=cs)
     return weighted_converged && _counterflow_constraints_converged(f,r,tolerance,w)
 end
 
@@ -936,16 +1025,23 @@ function _counterflow_steady_impl!(f;max_time_steps=800,timestep=Ref(_COUNTERFLO
         skip_dependent_transient=false,transient_update! = _counterflow_transient_update!,
         newton_options=NewtonPolicyOptions(),interrupt=nothing,eval_count=nothing)
     interrupt !== nothing && isnothing(eval_count) && (eval_count = Ref(0))
-    w=CounterflowWorkspace(f)
+    w=_counterflow_workspace(f)
+    w.jac_valid=false; w.jac_age=0; w.jac_dt=Inf; w.jac_evals=0
+    # A mechanism's rate coefficients can be edited between solves at the
+    # same temperature. Start with the same cold rate cache as a new workspace.
+    for cache in w.properties.rate_caches
+        cache.temperature=NaN
+    end
     cs=_counterflow_stats(f)
     # A failed steady trial must not replace the pseudo-time state; Cantera
     # writes trials to a separate vector (SteadyStateSystem::solve).
-    checkpoint=copy(f.state)
+    (; checkpoint,previous,growth_residual)=w.scratch
+    copyto!(checkpoint,f.state)
     _counterflow_newton!(f,w;loglevel,analytic,maxiters=newton_maxiters,
         skip_dependent_transient,transient_update!,newton_options,interrupt,eval_count) && return true
     cs.steady_failures+=1; COUNTERFLOW_STATS.steady_failures+=1
     copyto!(f.state,checkpoint)
-    dt=timestep[]; iterations=Ref(0); growth_residual=similar(f.state)
+    dt=timestep[]; iterations=Ref(0)
     successful_steps=0
     accepted_steps=0
     attempts=0
@@ -954,7 +1050,7 @@ function _counterflow_steady_impl!(f;max_time_steps=800,timestep=Ref(_COUNTERFLO
     retry_attempt=0
     while accepted_steps<max_time_steps
         attempts+=1
-        previous=copy(f.state)
+        copyto!(previous,f.state)
         j0=w.jac_evals
         if _counterflow_newton!(f,w;previous,dt,analytic,iterations,
                 maxiters=transient_newton_maxiters,skip_dependent_transient,transient_update!,newton_options,interrupt,eval_count)

@@ -45,8 +45,27 @@ end
         actual=solver_stats(f)
         Arrhenius.reset!(actual)
         iterations=Ref(0)
-        ok=Arrhenius._counterflow_newton!(f,CounterflowWorkspace(f);iterations,
-            maxiters=1,tolerance=0.,newton_options=NewtonPolicyOptions(cantera_compatible=compatible))
+        options=NewtonPolicyOptions(cantera_compatible=compatible)
+        fresh=deepcopy(f)
+        fresh_ok=Arrhenius._counterflow_newton!(fresh,CounterflowWorkspace(fresh);
+            maxiters=1,tolerance=0.,newton_options=options)
+        scratchwork=Arrhenius._counterflow_workspace(f)
+        scratch=map(k->getfield(scratchwork.scratch,k),fieldnames(typeof(scratchwork.scratch)))
+        for (i,a) in pairs(scratch)
+            @test !Base.mightalias(a,f.state)
+            @test all(j->!Base.mightalias(a,scratch[j]),1:i-1)
+            fill!(a,NaN)
+        end
+        @test scratchwork.scratch.residual_scales isa Vector{Float64}
+        @test length(scratchwork.scratch.residual_scales)==length(u)
+        for k in (:base_X,:base_rho,:base_cp,:base_h,:base_source)
+            fill!(getfield(scratchwork.properties,k),NaN)
+        end
+        ok=Arrhenius._counterflow_newton!(f,scratchwork;iterations,
+            maxiters=1,tolerance=0.,newton_options=options)
+        @test ok==fresh_ok
+        @test reinterpret(UInt64,f.state)==reinterpret(UInt64,fresh.state)
+        @test all(k->getfield(actual,k)==getfield(solver_stats(fresh),k),fieldnames(CounterflowStats))
         @test ok==compatible
         @test f.state==expected
         @test reinterpret(UInt64,vec(f.state))==reinterpret(UInt64,vec(expected))

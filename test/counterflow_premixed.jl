@@ -87,6 +87,8 @@ end
     solve!(twin;slope=.1,curve=.2)
     @test twin.converged
     @test ts.jacobians>0 && ts.newton_iterations>=ts.jacobians
+    @test ts.fd_jacobians==0
+    @test Arrhenius._counterflow_hybrid_chemistry(twin)
     @test !isempty(ts.grids) && last(ts.grids)==length(twin.grid)
     tc=pseudo_arclength!(twin;parameter=:fuel_mass_flux,steps=1,ds=.005,tolerance=1e-7)
     @test length(tc)==2 && all(p->p.residual_inf<1e-7,tc)
