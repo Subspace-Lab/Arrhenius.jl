@@ -11,6 +11,10 @@ z_left = last_point.grid[last_point.left_control_index]
 
 The grid stays fixed by default. With `refine_grid=true`, each solve can insert and prune nodes while preserving the two control coordinates. Choose `temperature_decrement_schedule` to replay a recorded schedule, or set `initial_time_step` to tune transient startup. On a failed correction, the driver restores the previous accepted grid and state before trying a smaller temperature decrement. A grid-size limit error propagates to the caller.
 
+Adaptive continuation treats a rise in peak temperature as a failed correction when the previous accepted strain is at most 98% of the largest strain seen. Below `strain_rate_tol` it returns the last accepted point. Otherwise it reduces the decrement by a factor of 0.7 and retries within the consecutive-error limit. A rejected solve consumes a `max_steps` iteration and remains visible in `solver_stats(flame)`. Both solver modes use the guard. Set `reject_branch_reversal=false` for the Cantera tutorial behavior. A prescribed decrement schedule bypasses the guard.
+
+The initial flame seeds the maximum strain. On an unstable-branch restart, the guard can first operate after strain falls 2% below the seed or a subsequent maximum.
+
 ## Strain, extinction and restart
 
 `strain_rate(flame)` gives the maximum absolute axial velocity gradient in s⁻¹. The `:mean` definition divides the inlet velocity drop by `z[end] - z[1]`, so shifting the grid origin preserves the result. The two potential-flow definitions, `:potential_flow_fuel` and `:potential_flow_oxidizer`, use the pressure curvature at the fuel inlet and density at the named inlet. They raise `DomainError` for positive curvature. Use `strain_rate(flame, :stoichiometric; fuel="H2")` for the absolute gradient at the stoichiometric surface. With O₂ as oxidizer, the molar ratio is `n_C + n_H/4 - n_O/2`, using the fuel's atom counts for elements present in the mechanism. Absent elements contribute zero, which gives Cantera's formula for any oxygen-containing gas. With another oxidizer, specify the oxidizer species and its molar stoichiometric ratio to the fuel.

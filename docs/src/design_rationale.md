@@ -6,6 +6,12 @@ This page records numerical choices visible in audited Arrhenius.jl and Cantera 
 
 Many original Cantera constants predate surviving issue/PR records. Where motivation cannot be established, it is stated as unknown rather than inferred. Cantera's original 1-D solver cites Kee, Coltrin, and Glarborg’s *Chemically Reacting Flow* ([publisher record](https://onlinelibrary.wiley.com/doi/book/10.1002/0471461296)). Cantera line links are pinned to the source SHA. Tests are those identified in the audits; “none found” means no dedicated test was located.
 
+## Two-point continuation on the unstable branch
+
+Cantera's Python sample adapts the decrement using the absolute change in peak temperature and checks the strain tolerance only after a solver exception. This continuation logic dates to `38f03f4c8` and `7d51556fd`. The Cantera library supplies the controlled solve. At 10 atm the tutorial trace in live Cantera 4.0.0a2 jumps back to the hot branch at point 187. The tutorial appends duplicate rows after restored failures. The live comparison driver skips those duplicates and still records 247 accepted points versus 242 in Arrhenius with rejection disabled. The two solves terminate at different points after the jump. [Cantera continuation sample](https://github.com/Cantera/cantera/blob/25c1ab1c3/samples/python/onedim/diffusion_flame_continuation.py)
+
+Arrhenius trades exact replication of the jump for robustness. Adaptive continuation rejects any rise in peak temperature once the previous strain is at most 98% of the running maximum. A jump can land at lower strain, and a reversal can begin with a rise below 1 K. The strain gate preserves temperature increases near the upper turning point. Use `reject_branch_reversal=false` for the tutorial policy. Scheduled replays bypass the guard. Each rejection counts toward `max_steps` and leaves its solve statistics available after rollback. A restart seeds the running maximum from its own initial strain.
+
 ## 1. Unknowns and scaling
 
 | Choice | Arrhenius.jl (mode) | Cantera | Other public codes | Why / source | Status | Test that pins it |

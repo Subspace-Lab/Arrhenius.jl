@@ -27,6 +27,100 @@ end
     seed=deepcopy(initial)
     solve!(seed;refine_grid=false,max_time_steps=100)
 
+    @testset "Adaptive branch reversal" begin
+        reversal=Arrhenius._two_point_branch_reversal
+        @test !reversal(true,false,99.,100.,1000.,1001.)
+        @test reversal(true,false,97.,100.,1000.,nextfloat(1000.))
+        @test !reversal(true,false,97.,100.,1000.,1000.)
+        @test reversal(true,false,98.,100.,1000.,1001.)
+        @test !reversal(true,true,97.,100.,1000.,1001.)
+        @test !reversal(false,false,97.,100.,1000.,1001.)
+
+        # Peak temperature (K) and maximum strain (/s) at accepted steps
+        # 130 through 187 of the unguarded 10 atm Li 2004 trajectory.
+        trajectory=[
+            (2017.9719668785742, 1.1275570072553968e7), (2002.7927564454849, 1.1275028131910477e7),
+            (1988.7323492916366, 1.1262294858884683e7), (1974.0725535527163, 1.1234148906462964e7),
+            (1958.7756031196718, 1.1197739430636432e7), (1944.670988457624, 1.1154449756085647e7),
+            (1929.720380718432, 1.1096241936003555e7), (1913.9479470352026, 1.10116673836987e7),
+            (1903.4465504614905, 1.09489021509483e7), (1889.739696163931, 1.0855985884770924e7),
+            (1875.94556677718, 1.074940634827881e7), (1862.0404176189677, 1.0634179288256396e7),
+            (1848.0674715477428, 1.05044944324166e7), (1834.0026442485726, 1.0367657989966273e7),
+            (1819.846157556728, 1.0216541864500698e7), (1805.5973842744306, 1.0050131033644646e7),
+            (1791.250875470532, 9.86713142195972e6), (1776.8151487152697, 9.666778036446549e6),
+            (1762.2828561597414, 9.447670413460562e6), (1747.6595732856, 9.217669759436985e6),
+            (1732.9406867295222, 8.990513034855528e6), (1718.131721137133, 8.741415531042695e6),
+            (1703.2320855216542, 8.48518225494566e6), (1688.2403063220393, 8.211897523542155e6),
+            (1673.1657150429583, 7.935967737379156e6), (1659.5885933459365, 7.677879478864003e6),
+            (1645.9516302359934, 7.40626451955977e6), (1632.2492161452526, 7.131915217249462e6),
+            (1618.4869814448782, 6.852323774503087e6), (1604.6714539015531, 6.567416907255892e6),
+            (1590.8012579129972, 6.281088100987551e6), (1576.4382414148288, 5.984299344989288e6),
+            (1562.0121202191942, 5.686191951063581e6), (1546.945678789723, 5.378446275801338e6),
+            (1533.390095427126, 5.102253304663698e6), (1519.7802204326886, 4.825785864830934e6),
+            (1506.0072507558123, 4.48497620032734e6), (1492.2577821066122, 4.205940476327384e6),
+            (1478.4873888826787, 3.836580597522599e6), (1463.2498099712516, 3.4839727668219954e6),
+            (1449.6974791742246, 3.2083345211513084e6), (1436.009721389647, 2.8880560303629804e6),
+            (1422.3424461378436, 2.5582663770910027e6), (1406.7838677109182, 2.223007840296606e6),
+            (1393.3893140056377, 1.9469584749488973e6), (1377.4382531270123, 1.5890233327002723e6),
+            (1363.9951138285228, 1.3098886852185251e6), (1347.6624450449299, 994957.8875101809),
+            (1330.22865266981, 686254.4532189695), (1308.7500227079506, 376699.9643558862),
+            (1322.885683325137, 558706.7002066688), (1303.1950037950091, 316437.95407217194),
+            (1313.0349731430638, 427233.11073636805), (1278.7169149840906, 102672.22063263202),
+            (1281.883990820619, 118083.12458955133), (1289.7984072551117, 166608.06956737727),
+            (1302.2254308523823, 281049.45785129204), (1983.6950023697716, 1.1214911263878578e7),
+        ]
+        old,strain=first(trajectory)
+        amax=strain
+        rejected=0
+        for (j,(T,a)) in enumerate(trajectory[2:end])
+            if reversal(true,false,strain,amax,old,T)
+                rejected=130+j
+                break
+            end
+            old,strain=T,a
+            amax=max(amax,strain)
+        end
+        @test rejected==180
+        @test (old,strain)==trajectory[179-129]
+        failure=Arrhenius._two_point_failure_action
+        @test failure(strain,amax,.1,false,20.,0,3)==(:stop,20.,0)
+        step=20.
+        for k in 1:3
+            action,next_step,errors=failure(strain,amax,.01,false,step,k-1,3)
+            @test next_step==.7step && errors==k
+            @test action==(k==3 ? :exhausted : :retry)
+            step=next_step
+        end
+
+        words(a)=reinterpret(UInt64,vec(a))
+        counters(f)=[getfield(solver_stats(f),k) for k in fieldnames(typeof(solver_stats(f)))
+                     if getfield(solver_stats(f),k) isa Int]
+        for compatible in (false,true)
+            f,g=deepcopy(seed),deepcopy(seed)
+            guarded=two_point_control!(f;max_steps=3,cantera_compatible=compatible)
+            tutorial=two_point_control!(g;max_steps=3,cantera_compatible=compatible,
+                reject_branch_reversal=false)
+            @test length(guarded)==length(tutorial)==3
+            @test all(words(p.state)==words(q.state) && words(p.grid)==words(q.grid)
+                      for (p,q) in zip(guarded,tutorial))
+            @test length(counters(f))==11 && counters(f)==counters(g)
+        end
+
+        # This coarse controlled flame rises by 0.07 K at its seventh accepted point (solve 9).
+        opts=(;max_steps=9,initial_temperature_decrement=100.,target_delta_Tmax=100.,
+               unstable_control_spacing=.8,cantera_compatible=true)
+        f=deepcopy(seed)
+        accepted=two_point_control!(f;opts...)
+        unguarded=two_point_control!(deepcopy(seed);opts...,reject_branch_reversal=false)
+        @test length(accepted)==6 && length(unguarded)==7
+        @test unguarded[7].max_temperature>unguarded[6].max_temperature
+        @test words(f.state)==words(unguarded[6].state)
+        @test words(f.grid)==words(unguarded[6].grid)
+        @test f.control_points==unguarded[6].control_points && f.converged
+        @test (f.fuel_mass_flux,f.oxidizer_mass_flux)==
+              (unguarded[6].fuel_mass_flux,unguarded[6].oxidizer_mass_flux)
+    end
+
     @testset "Controlled component bounds" begin
         f=deepcopy(seed)
         set_two_point_control!(f;temperature=1500.)

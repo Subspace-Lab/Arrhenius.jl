@@ -154,6 +154,26 @@ struct TwoPointControlPoint
     grid::Vector{Float64}
 end
 
+function _two_point_next_decrement(step, delta, target, limit)
+    if delta < .8target
+        return min(step + 3., limit)
+    elseif delta > target
+        return step * (.9target / delta)
+    end
+    return step
+end
+
+function _two_point_failure_action(strain, amax, tol, scheduled, step, errors, limit)
+    strain / amax < tol && return (:stop, step, errors)
+    scheduled && return (:rethrow, step, errors)
+    errors += 1
+    return (errors >= limit ? :exhausted : :retry, step * .7, errors)
+end
+
+_two_point_branch_reversal(enabled::Bool, scheduled::Bool, strain::Float64,
+    amax::Float64, Tmax_old::Float64, new_Tmax::Float64) =
+    enabled && !scheduled && strain <= .98amax && new_Tmax > Tmax_old
+
 """Trace a counterflow diffusion flame with Cantera's two-point temperature schedule.
 
 At every step, choose control locations from the first/last crossing of the
@@ -162,7 +182,12 @@ decrement, and solve on the current grid. Set `refine_grid=true` to adapt the
 grid at each step using `ratio`, `slope`, `curve`, `prune` and `max_points`.
 The default refinement criteria and temperature schedule follow Cantera's
 diffusion_flame_continuation example. A failed step restores the last accepted
-flame. A grid-size limit or an exception from `interrupt` then propagates.
+flame. Adaptive runs also restore it when peak temperature rises after strain
+has fallen to at most 98% of its running maximum. Set
+`reject_branch_reversal=false` to follow the Cantera tutorial through such
+a rise in either solver mode. Rejected solves count toward `max_steps` and
+remain visible in `solver_stats(f)`. The running maximum starts at the seed
+strain, including on unstable-branch restarts. A grid-size limit or an exception from `interrupt` then propagates.
 """
 function two_point_control!(f::CounterflowDiffusionFlame; max_steps=1000,
         initial_temperature_decrement=20., max_temperature_decrement=100.,
@@ -171,7 +196,7 @@ function two_point_control!(f::CounterflowDiffusionFlame; max_steps=1000,
         temperature_decrement_schedule=nothing,refine_grid::Bool=false,
         ratio=4.,slope=.1,curve=.2,prune=.05,max_points=1200,interrupt=nothing,
         max_consecutive_errors=3, max_time_steps=100, initial_time_step=1.0e-5, loglevel=0,
-        newton_options=nothing,cantera_compatible::Bool=false)
+        newton_options=nothing,cantera_compatible::Bool=false,reject_branch_reversal::Bool=true)
     (f.converged && isnothing(f.control_points)) ||
         throw(ArgumentError("two-point continuation requires a converged flame with control disabled"))
     max_steps>=1 && max_consecutive_errors>=1 ||
@@ -230,18 +255,25 @@ function two_point_control!(f::CounterflowDiffusionFlame; max_steps=1000,
             right_index=findfirst(==(ctrl[3]),f.grid)
             (!isnothing(left_index) && !isnothing(right_index)) ||
                 error("two-point control coordinates must remain on the grid")
-            Tmax=maximum(temperature(f)); strain=_two_point_max_strain_rate(f,f.state)
+            new_Tmax=maximum(temperature(f)); new_strain=_two_point_max_strain_rate(f,f.state)
+            if _two_point_branch_reversal(reject_branch_reversal,!isnothing(schedule),
+                    strain,amax,Tmax_old,new_Tmax)
+                restore_step!()
+                attempted=step
+                action,step,errors=_two_point_failure_action(strain,amax,strain_rate_tol,
+                    false,step,errors,max_consecutive_errors)
+                loglevel>0 && println("two-point step $i rejected branch reversal: Tmax=$Tmax_old -> $new_Tmax K, attempted dT=$attempted K, $action dT=$step K")
+                action===:retry && continue
+                break
+            end
+            Tmax=new_Tmax; strain=new_strain
             push!(points,TwoPointControlPoint(target,step,Tmax,strain,
                 f.fuel_mass_flux,f.oxidizer_mass_flux,copy(f.state),elapsed,
                 left_index,right_index,ctrl,copy(f.grid)))
             errors=0
             delta=abs(Tmax-Tmax_old)
             if isnothing(schedule)
-                if delta<.8target_delta_Tmax
-                    step=min(step+3.,max_temperature_decrement)
-                elseif delta>target_delta_Tmax
-                    step*=.9target_delta_Tmax/delta
-                end
+                step=_two_point_next_decrement(step,delta,target_delta_Tmax,max_temperature_decrement)
             end
             amax=max(strain,amax); Tmax_old=Tmax
             loglevel>0 && println("two-point step $i: Tmax=$Tmax K strain=$strain 1/s dT=$step K")
@@ -255,14 +287,15 @@ function two_point_control!(f::CounterflowDiffusionFlame; max_steps=1000,
                 (err isa ErrorException && err.msg in ("native counterflow continuation solver did not converge",
                     "native counterflow solver failed on $failed_grid_size points","counterflow refinement did not finish"))
             recoverable || rethrow()
-            strain/amax<strain_rate_tol && break
-            if !isnothing(schedule)
+            action,step,errors=_two_point_failure_action(strain,amax,strain_rate_tol,
+                !isnothing(schedule),step,errors,max_consecutive_errors)
+            action===:stop && break
+            if action===:rethrow
                 loglevel>0 && println("two-point scheduled step $i failed at target=$target K dT=$step K: ",sprint(showerror,err))
                 rethrow()
             end
-            step*=.7; errors+=1
             loglevel>0 && println("two-point step $i failed: ",sprint(showerror,err),"; retry dT=$step K")
-            errors>=max_consecutive_errors && break
+            action===:exhausted && break
         end
     end
     return points
