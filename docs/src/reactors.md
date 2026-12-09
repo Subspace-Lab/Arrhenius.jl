@@ -110,3 +110,31 @@ messages. Public property/RHS/Jacobian calls retain their existing exception typ
 This does not add recovery around exceptions thrown directly by an ODE RHS or
 Jacobian callback, or change any other reactor adapter. The physical `1e-7 J`
 criterion and the default temperature-coordinate limitation of #59 remain unchanged.
+
+## Secondary droplet breakup onset
+
+The Taylor analogy breakup (TAB) oscillator predicts the deformation and onset
+time for an already formed, initially spherical droplet exposed to a step in
+gas–liquid slip. The example uses a 100 μm droplet and water-like liquid
+properties. It prescribes constant diameter, properties, and slip.
+
+~~~julia
+using Arrhenius
+
+drop = TABDroplet(diameter=100e-6, liquid_density=1000.0, gas_density=1.2,
+    surface_tension=0.072, liquid_viscosity=1e-3, slip_speed=94.86832980505137)
+onset = tab_breakup_time(drop)
+shape = tab_deformation(drop, 20e-6)
+~~~
+
+`onset` is about 33.216 μs in this case. A rising crossing of unit deformation
+marks onset. Tangency at the first peak and asymptotic approach return
+`nothing`. The model uses the diameter-based Weber number, which is twice
+the radius-based number used by [O'Rourke and Amsden](https://digital.library.unt.edu/ark:/67531/metadc1106123/m2/1/high_res_d/6118786.pdf#page=5).
+The inviscid step limit requires a diameter-based Weber number above 12.
+Critical and overdamped drops require a number above 24. Underdamped drops
+with viscosity have a threshold between those limits.
+
+This isolated-drop calculation supplies an onset time for prescribed
+conditions. Injector geometry, primary jet atomization, daughter sizes and
+velocities, drop drag, and evaporation coupling require separate models.
