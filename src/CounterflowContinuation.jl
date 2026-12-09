@@ -154,6 +154,22 @@ struct TwoPointControlPoint
     grid::Vector{Float64}
 end
 
+function _two_point_next_decrement(step, delta, target, limit)
+    if delta < .8target
+        return min(step + 3., limit)
+    elseif delta > target
+        return step * (.9target / delta)
+    end
+    return step
+end
+
+function _two_point_failure_action(strain, amax, tol, scheduled, step, errors, limit)
+    strain / amax < tol && return (:stop, step, errors)
+    scheduled && return (:rethrow, step, errors)
+    errors += 1
+    return (errors >= limit ? :exhausted : :retry, step * .7, errors)
+end
+
 """Trace a counterflow diffusion flame with Cantera's two-point temperature schedule.
 
 At every step, choose control locations from the first/last crossing of the
@@ -237,11 +253,7 @@ function two_point_control!(f::CounterflowDiffusionFlame; max_steps=1000,
             errors=0
             delta=abs(Tmax-Tmax_old)
             if isnothing(schedule)
-                if delta<.8target_delta_Tmax
-                    step=min(step+3.,max_temperature_decrement)
-                elseif delta>target_delta_Tmax
-                    step*=.9target_delta_Tmax/delta
-                end
+                step=_two_point_next_decrement(step,delta,target_delta_Tmax,max_temperature_decrement)
             end
             amax=max(strain,amax); Tmax_old=Tmax
             loglevel>0 && println("two-point step $i: Tmax=$Tmax K strain=$strain 1/s dT=$step K")
@@ -255,14 +267,15 @@ function two_point_control!(f::CounterflowDiffusionFlame; max_steps=1000,
                 (err isa ErrorException && err.msg in ("native counterflow continuation solver did not converge",
                     "native counterflow solver failed on $failed_grid_size points","counterflow refinement did not finish"))
             recoverable || rethrow()
-            strain/amax<strain_rate_tol && break
-            if !isnothing(schedule)
+            action,step,errors=_two_point_failure_action(strain,amax,strain_rate_tol,
+                !isnothing(schedule),step,errors,max_consecutive_errors)
+            action===:stop && break
+            if action===:rethrow
                 loglevel>0 && println("two-point scheduled step $i failed at target=$target K dT=$step K: ",sprint(showerror,err))
                 rethrow()
             end
-            step*=.7; errors+=1
             loglevel>0 && println("two-point step $i failed: ",sprint(showerror,err),"; retry dT=$step K")
-            errors>=max_consecutive_errors && break
+            action===:exhausted && break
         end
     end
     return points
