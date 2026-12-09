@@ -98,6 +98,10 @@ boundary-block ablation. Free flames retain the Cantera endpoint approximation i
 See [PR #73 (ce6eb0ac)](https://github.com/Subspace-Lab/Arrhenius.jl/pull/73) and
 [Cantera OneDim::evalJacobian](https://github.com/Cantera/cantera/blob/726522be4e2a13454d8415b7ef799d621f665cf3/src/oneD/OneDim.cpp).
 
+### Fixed-grid counterflow pseudo-arclength continuation
+
+Cantera's steady Newton solver limits Jacobian age, rebuilds on failed damping, and uses a weighted RMS correction. Arrhenius carries the unshifted band factorization across continuation steps with the existing age limit of five. Reusing this matrix saves flame Jacobian evaluations while allowing extra backsolves. Row scaling accounts for the large absolute roundoff residuals of high-pressure flame equations. Automatic certification combines this backward-error measure with a small weighted correction. Both the tangent norm and the hyperplane use a mean over state unknowns, so the physical interpretation of an arc step survives grid replication. These choices apply to the fixed-grid bordered solver. [Cantera Newton implementation](https://github.com/Cantera/cantera/blob/726522be4e2a13454d8415b7ef799d621f665cf3/src/oneD/MultiNewton.cpp) and [continuation criteria](counterflow_continuation.md).
+
 ## References
 
 Publication records below are linked to DOI/publisher records and transcribed from DOI metadata. Code and PR links above evidence implementation; these papers provide algorithm lineage or software context.

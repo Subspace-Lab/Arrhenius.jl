@@ -483,6 +483,27 @@ end
 
 _continuation_scaled_residual(r, scales) = maximum(i -> abs(r[i])/scales[i], eachindex(r))
 
+function _continuation_weights!(weights, u, ss)
+    for k in axes(u, 1)
+        weights[k] = ss * max(0.05 * maximum(abs, @view(u[k,:])), 1e-7)
+    end
+    return weights
+end
+
+function _continuation_norm(du, dp, weights, qs)
+    squared = 0.0
+    @inbounds for j in axes(du,2), k in axes(du,1)
+        squared += abs2(du[k,j] / weights[k])
+    end
+    return sqrt(squared / length(du) + (dp/qs)^2)
+end
+
+function _continuation_covector!(cu, tu, weights)
+    n = length(tu)
+    @. cu = (tu / weights^2) / n
+    return cu
+end
+
 function _continuation_correct!(f, w, work, s, jac, u0, p0, tu, tp, parameter, weights, qscale, ds;
         tolerance, maxiters, analytic, fluxbase, jacobian_age, residual_norm)
     (; u, trial, pred, cu, r, fp, rhs) = work
@@ -491,7 +512,7 @@ function _continuation_correct!(f, w, work, s, jac, u0, p0, tu, tp, parameter, w
     isfinite(ppred) && ppred > 0 && all(isfinite, pred) && all(>(0), @view(pred[1,:])) || return nothing
     copyto!(u, pred)
     p = ppred
-    @. cu = tu / weights^2
+    _continuation_covector!(cu, tu, weights)
     cp = tp/qscale^2
     bw = 2size(u,1)-1
     scales = w.scratch.residual_scales
@@ -524,7 +545,7 @@ function _continuation_correct!(f, w, work, s, jac, u0, p0, tu, tp, parameter, w
                 NaN
             end
             du = reshape(rhs, size(u))
-            step_norm = residual_norm === :auto ? sqrt(sum(abs2, du ./ weights) + (dp/qscale)^2) : Inf
+            step_norm = residual_norm === :auto ? _continuation_norm(du, dp, weights, qscale) : Inf
             auto_small && step_norm <= tolerance && return (u,p,rn,it)
             merit_prev = hypot(measure, g)
             accepted = false
@@ -594,7 +615,7 @@ function _continuation_tangent!(f, w, work, s, u, p, parameter, weights, qscale;
         else
             du = reshape(-direction .* z, size(u))
         end
-        nt = sqrt(sum(abs2, du ./ weights) + (tp/qscale)^2)
+        nt = _continuation_norm(du, tp, weights, qscale)
         du ./= nt
         return du, tp/nt
     finally
@@ -707,7 +728,19 @@ function _continuation_stop(point, min_temperature, parameter_bounds)
     return :steps
 end
 
-"""Trace or restart a fixed-grid branch with a bordered pseudo-arclength Newton corrector."""
+"""
+    pseudo_arclength!(f; parameter, steps=40, ds=0.05, tolerance=1e-8, residual_norm=:auto, ...)
+
+Trace or restart a fixed-grid counterflow branch with a bordered Newton corrector.
+The state contribution to arclength is a weighted RMS over all grid unknowns.
+Component weights and the default parameter scale follow each accepted state.
+Supply `parameter_scale` to fix the parameter scale throughout a call.
+
+`:auto` accepts the raw infinity norm or a small row-scaled residual with a small
+Newton correction. `:inf` requires the raw norm, and `:scaled` requires the
+row-scaled norm in the corrector. All modes also enforce the hyperplane constraint.
+Each point reports the raw infinity norm. Set `jacobian_age=0` for full Newton.
+"""
 function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothing,min_ds=nothing,max_ds=nothing,
         tolerance=1e-8,residual_norm::Symbol=:auto,max_corrector_iters=18,parameter_scale=nothing,state_scale=nothing,analytic=true,direction=1,
         jacobian_age::Int=5, target_corrector_iters::Int=5, stop_after_turning_points::Union{Nothing,Int}=nothing,
@@ -746,7 +779,7 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
     mind=Float64(isnothing(min_ds) ? (isnothing(saved) ? step/16 : saved.min_ds) : min_ds)
     maxd=Float64(isnothing(max_ds) ? (isnothing(saved) ? 2step : saved.max_ds) : max_ds)
     isfinite(step) && 0<mind<=step<=maxd || throw(ArgumentError("require 0<min_ds<=ds<=max_ds"))
-    weights=ss .* [max(.05*maximum(abs,@view(u0[k,:])),1e-7) for k in axes(u0,1)]
+    weights = _continuation_weights!(Vector{Float64}(undef, size(u0,1)), u0, ss)
     w = _counterflow_workspace(f)
     work = _continuation_workspace(u0)
     jac = _ContinuationJacobian(nothing, w.pivots, false, false, 0, false)
@@ -781,6 +814,13 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
                     _continuation_set_parameter!(f, parameter, p0, baseparam)
                 end
             end
+            # Normalize old v1 tangents and explicit scale overrides in the current metric.
+            nt = _continuation_norm(tu, tp, weights, qs)
+            isfinite(nt) && nt > 0 || throw(ArgumentError("degenerate checkpoint tangent"))
+            if !isapprox(nt, 1.; rtol=8eps())
+                tu ./= nt
+                tp /= nt
+            end
         end
         lastsign = sign(tp)
         since_turn = 0
@@ -811,8 +851,9 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
             @. du = u1-u0
             orient = dot(du, work.cu) + dp*tp/qs^2
             orient < 0 && (du .*= -1; dp *= -1)
-            @. work.r = du/weights
-            nt = sqrt(sum(abs2, work.r) + (dp/qs)^2)
+            _continuation_weights!(weights, u1, ss)
+            isnothing(parameter_scale) && (qs = max(abs(p1), 1.))
+            nt = _continuation_norm(du, dp, weights, qs)
             isfinite(nt) && nt > 0 || error("degenerate pseudo-arclength secant")
             tu .= du ./ nt
             tp = dp/nt
