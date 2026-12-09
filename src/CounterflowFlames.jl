@@ -871,8 +871,8 @@ function _counterflow_newton!(f,w;previous=nothing,dt=Inf,maxiters=0,tolerance=1
         for j in axes(u,2),k in axes(u,1)
             # Cantera permits -1e-7 trace species during damped Newton steps.
             # Enforcing strict positivity stalls initially absent hydrocarbon radicals.
-            low=k==1 ? .2 : k<=n+1 ? -1e-7 : -1e5
-            high=k==1 ? 6. : k<=n+1 ? 1.00001 : 1e5
+            low=k==1 ? .2 : k<=n+1 ? -1e-7 : (k==size(u,1)-2 ? -1e20/_counterflow_Vscale : -1e20)
+            high=k==1 ? 6. : k<=n+1 ? 1.00001 : (k==size(u,1)-2 ? 1e20/_counterflow_Vscale : 1e20)
             if use_cantera_step_bounds
                 low,high=_cantera_counterflow_state_bounds(f,u,j,k)
             end

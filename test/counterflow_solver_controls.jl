@@ -2,20 +2,19 @@ using Test, Arrhenius, LinearAlgebra
 
 struct CounterflowTestInterrupt <: Exception end
 
-# An identity Jacobian gives Newton an exact step from Uo=0 to -1e-8.
-# Cantera's controlled V lower bound would permit that step in the wrong row.
-struct AuxiliaryFluxRoot{G}
+# A linear residual gives Newton an exact step to the planted flow state.
+struct CounterflowRoot{G,C}
     gas::G
     state::Matrix{Float64}
     pressure::Float64
-    control_points::NTuple{4,Float64}
+    control_points::C
+    target::Matrix{Float64}
 end
-function Arrhenius.counterflow_residual!(r,f::AuxiliaryFluxRoot,u,w;kwargs...)
-    fill!(r,0.)
-    r[f.gas.n_species+2,1]=u[f.gas.n_species+2,1]+1e-8
+function Arrhenius.counterflow_residual!(r,f::CounterflowRoot,u,w;kwargs...)
+    @. r=u-f.target
     return r
 end
-function Arrhenius._counterflow_jacobian!(f::AuxiliaryFluxRoot,u,w,r;kwargs...)
+function Arrhenius._counterflow_jacobian!(f::CounterflowRoot,u,w,r;kwargs...)
     fill!(w.band,0.)
     w.band[4size(u,1)-1,:].=1.
     return w.band
@@ -40,12 +39,35 @@ end
         @test collect(bounds(n+5)) ≈ [-1e20,1e20].*rho
 
         u[n+2,1]=0.
-        model=AuxiliaryFluxRoot(gas,u,f.pressure,f.control_points)
+        target=copy(u)
+        target[n+2,1]=-1e-8 # Allowed by the controlled V bound, forbidden for Uo.
+        model=CounterflowRoot(gas,u,f.pressure,f.control_points,target)
         trace=Tuple[]
         @test !Arrhenius._counterflow_newton!(model,CounterflowWorkspace(f);maxiters=1,
             newton_options=NewtonPolicyOptions(cantera_compatible=true),step_trace=trace)
         @test !only(trace)[1]
         @test iszero(u[n+2,1])
+    end
+
+    @testset "Native flow bounds, controlled=$controlled" for controlled in (false,true)
+        f=deepcopy(seed)
+        controlled && set_two_point_control!(f;temperature=1500.)
+        B=size(f.state,1)
+        rows=controlled ? (:Uo=>B-3,:V=>B-2,:m=>B) : (:V=>B-2,:m=>B)
+        for (component,k) in rows, root in (2e5,-1.)
+            @testset "$component root=$root" begin
+                u=copy(f.state)
+                u[k,1]=controlled && component==:V ? -1e-5/Arrhenius._counterflow_Vscale : 0.
+                target=copy(u)
+                target[k,1]=root
+                starting_value=u[k,1]
+                model=CounterflowRoot(gas,u,f.pressure,f.control_points,target)
+                ok=Arrhenius._counterflow_newton!(model,CounterflowWorkspace(f);maxiters=3)
+                allowed=root>0 || !controlled || component==:m
+                @test ok==allowed
+                @test u[k,1]==(allowed ? root : starting_value)
+            end
+        end
     end
 
     @testset "Interrupt sees accepted states" begin
