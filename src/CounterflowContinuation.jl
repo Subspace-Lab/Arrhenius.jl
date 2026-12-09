@@ -457,6 +457,7 @@ mutable struct _ContinuationJacobian
     shifted::Bool
     valid::Bool
     age::Int
+    scales_valid::Bool
 end
 
 function _continuation_factor_cache!(jac, w, bw, u, p, jacobian_age)
@@ -471,8 +472,19 @@ function _continuation_factor_cache!(jac, w, bw, u, p, jacobian_age)
     return factor
 end
 
+function _continuation_build!(jac, f, w, s, u, p, r, bw, analytic, jacobian_age)
+    _counterflow_jacobian!(f, u, w, r; analytic)
+    s.jacobian_evals += 1
+    factor = _continuation_factor_cache!(jac, w, bw, u, p, jacobian_age)
+    _counterflow_residual_scales!(w.scratch.residual_scales, w.jacobian, u, bw)
+    jac.scales_valid = true
+    return factor
+end
+
+_continuation_scaled_residual(r, scales) = maximum(i -> abs(r[i])/scales[i], eachindex(r))
+
 function _continuation_correct!(f, w, work, s, jac, u0, p0, tu, tp, parameter, weights, qscale, ds;
-        tolerance, maxiters, analytic, fluxbase, jacobian_age)
+        tolerance, maxiters, analytic, fluxbase, jacobian_age, residual_norm)
     (; u, trial, pred, cu, r, fp, rhs) = work
     @. pred = u0 + ds*tu
     ppred = p0 + ds*tp
@@ -482,6 +494,9 @@ function _continuation_correct!(f, w, work, s, jac, u0, p0, tu, tp, parameter, w
     @. cu = tu / weights^2
     cp = tp/qscale^2
     bw = 2size(u,1)-1
+    scales = w.scratch.residual_scales
+    gtol = tolerance*max(1.,ds)
+    last_step_norm = Inf
     for it in 1:maxiters
         s.corrector_iters += 1
         refresh = !jac.valid || jac.age >= jacobian_age
@@ -490,11 +505,16 @@ function _continuation_correct!(f, w, work, s, jac, u0, p0, tu, tp, parameter, w
             counterflow_residual!(r, f, u, w)
             rn = norm(r, Inf)
             g = _continuation_constraint(u, p, pred, ppred, cu, cp)
-            rn <= tolerance && abs(g) <= tolerance*max(1.,ds) && return (u,p,rn,it)
+            residual_norm !== :scaled && rn <= tolerance && abs(g) <= gtol && return (u,p,rn,it)
             if refresh
-                _counterflow_jacobian!(f, u, w, r; analytic)
-                s.jacobian_evals += 1
-                isnothing(_continuation_factor_cache!(jac, w, bw, u, p, jacobian_age)) && return nothing
+                isnothing(_continuation_build!(jac, f, w, s, u, p, r, bw, analytic, jacobian_age)) && return nothing
+            end
+            scaled = residual_norm !== :inf && jac.scales_valid
+            measure = scaled ? _continuation_scaled_residual(r, scales) : rn
+            auto_small = residual_norm === :auto && scaled && measure <= min(tolerance,1e-11) && abs(g) <= gtol
+            if (residual_norm === :scaled && scaled && measure <= tolerance && abs(g) <= gtol) ||
+                    (auto_small && last_step_norm <= tolerance)
+                return (u,p,rn,it)
             end
             _continuation_fp!(fp, r, f, w, u, p, parameter, fluxbase)
             dp = try
@@ -504,7 +524,9 @@ function _continuation_correct!(f, w, work, s, jac, u0, p0, tu, tp, parameter, w
                 NaN
             end
             du = reshape(rhs, size(u))
-            merit_prev = hypot(rn, g)
+            step_norm = residual_norm === :auto ? sqrt(sum(abs2, du ./ weights) + (dp/qscale)^2) : Inf
+            auto_small && step_norm <= tolerance && return (u,p,rn,it)
+            merit_prev = hypot(measure, g)
             accepted = false
             alpha = 1.0
             for _ in 1:8
@@ -514,10 +536,12 @@ function _continuation_correct!(f, w, work, s, jac, u0, p0, tu, tp, parameter, w
                     _continuation_set_parameter!(f, parameter, pn, fluxbase)
                     counterflow_residual!(fp, f, trial, w)
                     gn = _continuation_constraint(trial, pn, pred, ppred, cu, cp)
-                    merit_new = hypot(norm(fp,Inf), gn)
+                    trial_measure = scaled ? _continuation_scaled_residual(fp, scales) : norm(fp,Inf)
+                    merit_new = hypot(trial_measure, gn)
                     if merit_new < merit_prev
                         copyto!(u, trial)
                         p = pn
+                        last_step_norm = alpha*step_norm
                         if !refresh
                             jac.age += 1
                             merit_new > 0.5*merit_prev && (jac.valid = false)
@@ -537,14 +561,13 @@ function _continuation_correct!(f, w, work, s, jac, u0, p0, tu, tp, parameter, w
 end
 
 function _continuation_tangent!(f, w, work, s, u, p, parameter, weights, qscale;
-        analytic, fluxbase, direction, jacobian_age=0,
-        jac=_ContinuationJacobian(nothing, w.pivots, false, false, 0))
+        analytic, fluxbase, direction, jacobian_age=0, initial_factor=nothing,
+        jac=_ContinuationJacobian(nothing, w.pivots, false, false, 0, false))
     try
         (; r, fp, z) = work
         bw = 2size(u,1)-1
-        _counterflow_jacobian!(f, u, w, r; analytic)
-        s.jacobian_evals += 1
-        factor = _continuation_factor_cache!(jac, w, bw, u, p, jacobian_age)
+        factor = isnothing(initial_factor) ?
+            _continuation_build!(jac, f, w, s, u, p, r, bw, analytic, jacobian_age) : initial_factor
         isnothing(factor) && error("initial continuation tangent has a singular Jacobian even after shifting")
         piv, shifted = factor
         _continuation_fp!(fp, r, f, w, u, p, parameter, fluxbase)
@@ -686,12 +709,13 @@ end
 
 """Trace or restart a fixed-grid branch with a bordered pseudo-arclength Newton corrector."""
 function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothing,min_ds=nothing,max_ds=nothing,
-        tolerance=1e-8,max_corrector_iters=18,parameter_scale=nothing,state_scale=nothing,analytic=true,direction=1,
+        tolerance=1e-8,residual_norm::Symbol=:auto,max_corrector_iters=18,parameter_scale=nothing,state_scale=nothing,analytic=true,direction=1,
         jacobian_age::Int=5, target_corrector_iters::Int=5, stop_after_turning_points::Union{Nothing,Int}=nothing,
         steps_after_turning_point::Int=0, min_temperature::Union{Nothing,Real}=nothing,
         parameter_bounds::Union{Nothing,Tuple{Real,Real}}=nothing)
     (f isa CounterflowDiffusionFlame || f isa CounterflowPremixedFlame || f isa CounterflowTwinPremixedFlame) ||
         throw(ArgumentError("pseudo-arclength is implemented for diffusion, opposed premixed, and twin premixed flames"))
+    residual_norm in (:auto, :scaled, :inf) || throw(ArgumentError("residual_norm must be :auto, :scaled, or :inf"))
     jacobian_age >= 0 || throw(ArgumentError("jacobian_age must be nonnegative"))
     target_corrector_iters >= 1 || throw(ArgumentError("target_corrector_iters must be positive"))
     max_corrector_iters >= 1 || throw(ArgumentError("max_corrector_iters must be positive"))
@@ -725,16 +749,24 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
     weights=ss .* [max(.05*maximum(abs,@view(u0[k,:])),1e-7) for k in axes(u0,1)]
     w = _counterflow_workspace(f)
     work = _continuation_workspace(u0)
-    jac = _ContinuationJacobian(nothing, w.pivots, false, false, 0)
+    jac = _ContinuationJacobian(nothing, w.pivots, false, false, 0, false)
     stats = _ContinuationStats(termination_reason=:error)
     pts = CounterflowContinuationPoint[]
     try
         _continuation_set_parameter!(f, parameter, p0, baseparam)
         counterflow_residual!(work.r, f, u0, w)
         rn0 = norm(work.r, Inf)
-        rn0 <= tolerance || throw(ArgumentError("initial/restart residual $rn0 exceeds tolerance $tolerance"))
+        initial_factor = nothing
+        if !(rn0 <= tolerance)
+            residual_norm === :inf && throw(ArgumentError("initial/restart residual $rn0 exceeds tolerance $tolerance"))
+            initial_factor = _continuation_build!(jac, f, w, stats, u0, p0, work.r, 2size(u0,1)-1, analytic, jacobian_age)
+            scaled_rn0 = _continuation_scaled_residual(work.r, w.scratch.residual_scales)
+            startup_tol = residual_norm === :scaled ? tolerance : min(tolerance,1e-10)
+            scaled_rn0 <= startup_tol || throw(ArgumentError("initial/restart scaled residual $scaled_rn0 exceeds $startup_tol (raw residual $rn0)"))
+            isnothing(initial_factor) && isnothing(saved) && error("initial continuation tangent has a singular Jacobian even after shifting")
+        end
         if isnothing(saved)
-            tu,tp=_continuation_tangent!(f,w,work,stats,u0,p0,parameter,weights,qs;analytic,fluxbase=baseparam,direction,jacobian_age,jac)
+            tu,tp=_continuation_tangent!(f,w,work,stats,u0,p0,parameter,weights,qs;analytic,fluxbase=baseparam,direction,jacobian_age,initial_factor,jac)
             arc=0.
         else
             tu,tp,arc=saved.tangent_state,saved.tangent_parameter,saved.arclength
@@ -744,9 +776,7 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
                     _continuation_set_parameter!(f, parameter, rp, baseparam)
                     counterflow_residual!(work.r, f, ref, w)
                     bw = 2size(ref,1)-1
-                    _counterflow_jacobian!(f, ref, w, work.r; analytic)
-                    stats.jacobian_evals += 1
-                    _continuation_factor_cache!(jac, w, bw, ref, rp, jacobian_age)
+                    _continuation_build!(jac, f, w, stats, ref, rp, work.r, bw, analytic, jacobian_age)
                     jac.age = age
                     _continuation_set_parameter!(f, parameter, p0, baseparam)
                 end
@@ -759,7 +789,7 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
         while reason === :steps && stats.accepted_steps < steps
             builds_before = stats.jacobian_evals
             corrected = _continuation_correct!(f,w,work,stats,jac,u0,p0,tu,tp,parameter,weights,qs,step;
-                tolerance,maxiters=max_corrector_iters,analytic,fluxbase=baseparam,jacobian_age)
+                tolerance,maxiters=max_corrector_iters,analytic,fluxbase=baseparam,jacobian_age,residual_norm)
             if isnothing(corrected)
                 jac.valid = false
                 jac.age = 0
