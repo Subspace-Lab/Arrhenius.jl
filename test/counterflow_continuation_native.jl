@@ -1,5 +1,16 @@
 using Test, Arrhenius, NPZ
 
+@testset "Continuation grid interpolation" begin
+    z = [0., 2., 5., 8.]
+    u = [z'; (3 .* z .- 1)']
+    u[1,1] = -0.0
+    interp(x) = Arrhenius._continuation_interpolate_state(z, u, x)
+    @test isequal(interp(z), u)
+    @test interp([1., 3.5]) == (u[:,1:2] + u[:,2:3])/2
+    @test isequal(interp(z[[1,3,4]]), u[:,[1,3,4]])
+    @test interp([.5, 4.]) ≈ [.5 4.; .5 11.]
+end
+
 @testset "counterflow pseudo-arclength continuation" begin
     mechanism=joinpath(dirname(pathof(Arrhenius)),"..","mechanism","h2o2.yaml")
     if isfile(mechanism*".npz")
@@ -33,6 +44,7 @@ using Test, Arrhenius, NPZ
             weak_flame=mktempdir() do dir
                 checkpoint=joinpath(dir,"counterflow-continuation.npz")
                 save_continuation_checkpoint(checkpoint,f,curve[2];parameter=:inlet_flux_scale)
+                @test curve[2].grid == grid && curve[2].grid !== f.grid
                 @test String(NPZ.npzread(checkpoint)["format_utf8"])=="arrhenius-counterflow-continuation-v1"
                 f2=CounterflowDiffusionFlame(gas;fuel="H2:1",oxidizer="O2:1",
                     mdot_fuel=.5,mdot_oxidizer=3.,T_oxidizer=500.,width=.018,grid)
@@ -455,5 +467,127 @@ end
         _, shifted = Arrhenius._continuation_factor_cache!(jac, w, 1, ones(1,3), 1., 5)
         @test shifted && jac.shifted
         @test !jac.valid && isnothing(jac.reference)
+    end
+end
+
+@testset "Adaptive counterflow pseudo-arclength" begin
+    gas = CreateSolution(joinpath(dirname(pathof(Arrhenius)), "..", "mechanism", "h2o2.yaml"))
+    grid = collect(range(0, .018; length=12))
+    seed = CounterflowDiffusionFlame(gas; fuel="H2:1", oxidizer="O2:1", mdot_fuel=.5,
+        mdot_oxidizer=3., T_oxidizer=500., width=.018, grid)
+    solve!(seed; refine_grid=false, max_time_steps=100)
+    opts = (; parameter=:inlet_flux_scale, state_scale=20., target_corrector_iters=30,
+        max_corrector_iters=40, analytic=false, tolerance=1e-10, min_ds=1e-12)
+    for invalid in ((;regrid_interval=0), (;regrid_passes=0), (;regrid_passes=5),
+                    (;max_points=4), (;ratio=1.), (;prune=.3))
+        @test_throws ArgumentError pseudo_arclength!(seed; opts..., refine_grid=true, invalid...)
+    end
+
+    @testset "Fixed-grid compatibility and rollback" begin
+        fixed = deepcopy(seed)
+        implicit = deepcopy(seed)
+        small = (; ds=1e-10, max_ds=1e-10, steps=6, max_corrector_iters=1, tolerance=1e-7)
+        ordinary = pseudo_arclength!(implicit; opts..., small...)
+        reference = pseudo_arclength!(fixed; opts..., small..., refine_grid=false)
+        bits(x) = reinterpret(UInt64, vec(x))
+        @test continuation_stats(fixed) == continuation_stats(implicit)
+        @test all(zip(ordinary,reference)) do (p,q)
+            bits(p.state) == bits(q.state) && bits(p.tangent_state) == bits(q.tangent_state) &&
+                bits(p.grid) == bits(q.grid) && bits([p.tangent_parameter]) == bits([q.tangent_parameter])
+        end
+        f = deepcopy(seed)
+        rolled_back = pseudo_arclength!(f; opts..., small..., refine_grid=true)
+        stats = continuation_stats(f)
+        @test stats.regrids == 0 && stats.regrid_failures == 3
+        @test stats.accepted_steps == small.steps
+        @test all(zip(rolled_back,reference)) do (p,q)
+            p.grid == q.grid && p.state == q.state && p.parameter == q.parameter
+        end
+        @test f.converged && f.state == fixed.state && f.grid == fixed.grid
+        @test (f.fuel_mass_flux, f.oxidizer_mass_flux) == (fixed.fuel_mass_flux, fixed.oxidizer_mass_flux)
+
+        # Overflow on advance two must restore advance one and preserve the original exception.
+        f = deepcopy(seed)
+        previous = last(pseudo_arclength!(deepcopy(seed); opts..., ds=.01, steps=1))
+        @test_throws "exceeds max_points" pseudo_arclength!(f; opts..., ds=.01, steps=3,
+            refine_grid=true, regrid_interval=2, max_points=12)
+        @test f.grid == previous.grid && f.state == previous.state && f.converged
+        @test f.fuel_mass_flux == previous.fuel_mass_flux
+
+        # Pass one changes the dimensions. Overflow on pass two precedes the
+        # commit of the enclosing advance and must restore the original seed.
+        f = deepcopy(seed)
+        @test_throws "exceeds max_points" pseudo_arclength!(f; opts..., ds=.045, steps=1,
+            refine_grid=true, regrid_passes=2, max_points=20)
+        @test continuation_stats(f).regrids == 1 && continuation_stats(f).accepted_steps == 0
+        @test f.grid == seed.grid && f.anchor == seed.anchor && f.state == seed.state && f.converged
+
+        # Restart follows the saved positive tangent even when the tangent
+        # solver initializes its new-grid tangent with negative direction.
+        mktempdir() do dir
+            path = joinpath(dir,"orientation.npz")
+            save_continuation_checkpoint(path, fixed, reference[1]; parameter=opts.parameter)
+            resumed = deepcopy(seed)
+            pts = pseudo_arclength!(resumed; opts..., restart=path, refine_grid=true, direction=-1,
+                ds=.045, max_ds=.045, steps=5)
+            changed = findfirst(i -> pts[i+1].grid != pts[i].grid, 1:length(pts)-1)
+            @test !isnothing(changed)
+            @test pts[changed+1].tangent_parameter > 0
+        end
+    end
+
+    @testset "Fold and checkpoints, interval $interval" for interval in (1,2,5)
+        f = deepcopy(seed)
+        # Certify the initial point to the same bound as the returned branch.
+        Arrhenius._counterflow_newton!(f, CounterflowWorkspace(f); tolerance=1e-11, maxiters=12)
+        pts = pseudo_arclength!(f; opts..., refine_grid=true, regrid_interval=interval,
+            ds=.045, max_ds=.045, steps=1500, residual_norm=:scaled, tolerance=3e-12,
+            stop_after_turning_points=1, steps_after_turning_point=4)
+        @test continuation_stats(f).regrids >= 1
+        @test length(pts[end].grid) != length(pts[1].grid)
+        @test f.grid == pts[end].grid && f.state == pts[end].state
+        @test count(p -> p.turning_point, pts) == 1
+        @test findfirst(p -> p.turning_point, pts) == length(pts)-4
+        @test all(p -> p.grid == seed.grid, pts[1:interval])
+        check = deepcopy(f)
+        for p in pts
+            @test length(p.grid) == size(p.state,2) && all(>(0),diff(p.grid))
+            check.grid, check.state = p.grid, p.state
+            check.fuel_mass_flux, check.oxidizer_mass_flux = p.fuel_mass_flux, p.oxidizer_mass_flux
+            w = CounterflowWorkspace(check)
+            r = similar(p.state)
+            counterflow_residual!(r, check, p.state, w)
+            J = Arrhenius._counterflow_jacobian!(check, p.state, w, r; analytic=false)
+            scales = Arrhenius._counterflow_residual_scales!(w.scratch.residual_scales, J, p.state, 2size(r,1)-1)
+            @test Arrhenius._continuation_scaled_residual(r, scales) <= 1e-11
+        end
+        @test pts[2].grid != f.grid
+        mktempdir() do dir
+            path = joinpath(dir,"point.npz")
+            for p in (pts[2], pts[end])
+                save_continuation_checkpoint(path, f, p; parameter=opts.parameter, overwrite=true)
+                resumed = deepcopy(f)
+                saved = restore_continuation_checkpoint!(resumed, path)
+                @test resumed.grid == p.grid && resumed.state == p.state
+                @test saved.tangent_state == p.tangent_state
+            end
+        end
+    end
+    @testset "Control temperature and premixed remeshing" begin
+        f = deepcopy(seed)
+        solve!(f; ratio=5., slope=.25, curve=.5)
+        two_point_control!(f; max_steps=1)
+        ctrl = pseudo_arclength!(f; parameter=:control_temperature, refine_grid=true,
+            ds=.001, steps=5, tolerance=1e-7, state_scale=20., max_corrector_iters=60, analytic=false)
+        @test continuation_stats(f).regrids > 0
+        @test ctrl[end].state == f.state && ctrl[end].grid == f.grid
+        @test f.control_points[1] in f.grid && f.control_points[3] in f.grid
+        pre = CounterflowPremixedFlame(gas; reactants="H2:1.6,O2:1,AR:7", P=.05one_atm,
+            width=.2, mdot_reactants=.12, mdot_products=.06, T_reactants=373.)
+        solve!(pre; ratio=5., slope=.22, curve=.35)
+        pts = pseudo_arclength!(pre; parameter=:fuel_mass_flux, refine_grid=true,
+            ds=.001, steps=5, tolerance=1e-7, state_scale=20., max_corrector_iters=50, analytic=false)
+        @test continuation_stats(pre).regrids > 0
+        @test pre.grid == pts[end].grid && pre.state == pts[end].state
     end
 end

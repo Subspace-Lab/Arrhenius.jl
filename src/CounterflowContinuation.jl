@@ -1,7 +1,6 @@
-"""Fixed-grid pseudo-arclength predictor-corrector for counterflow flames.
+"""A counterflow pseudo-arclength point, with its grid, state and oriented tangent.
 Supported parameters: fuel_mass_flux, oxidizer_mass_flux, pressure, inlet_flux_scale (proportional scaling of both inlet mass fluxes), or control_temperature for a controlled diffusion flame.
-The bordered correction uses banded block elimination with deflation near a simple fold. The initial flame must be converged; no grid refinement is
-performed during tracing.
+The bordered correction uses banded block elimination with deflation near a simple fold.
 """
 struct CounterflowContinuationPoint
     parameter::Float64
@@ -24,9 +23,11 @@ struct CounterflowContinuationPoint
     inlet_flux_base::Tuple{Float64,Float64}
     # Reconstruct the same chord on restart without saving band matrices or pivots.
     linearization::Union{Nothing,Tuple{Matrix{Float64},Float64,Int}}
+    grid::Vector{Float64}
 end
 
-CounterflowContinuationPoint(args::Vararg{Any,18}) = CounterflowContinuationPoint(args..., nothing)
+CounterflowContinuationPoint(args::Vararg{Any,18}) = CounterflowContinuationPoint(args..., nothing, Float64[])
+CounterflowContinuationPoint(args::Vararg{Any,19}) = CounterflowContinuationPoint(args..., Float64[])
 
 function _continuation_factor!(w, bw, n)
     copyto!(w.jacobian, w.band)
@@ -378,6 +379,8 @@ Base.@kwdef mutable struct _ContinuationStats
     linear_solves::Int = 0
     deflated_solves::Int = 0
     turning_points::Int = 0
+    regrids::Int = 0
+    regrid_failures::Int = 0
     termination_reason::Symbol = :not_run
 end
 
@@ -391,7 +394,24 @@ function continuation_stats(f)
     end
     return (; steps=s.accepted_steps+s.rejected_steps, s.accepted_steps, s.rejected_steps,
             s.corrector_iters, s.jacobian_evals, s.linear_solves, s.deflated_solves,
-            s.turning_points, s.termination_reason)
+            s.turning_points, s.regrids, s.regrid_failures, s.termination_reason)
+end
+
+function _continuation_interpolate_state(z_old, u_old, z_new)
+    u_new = similar(u_old, size(u_old, 1), length(z_new))
+    for (j, z) in pairs(z_new)
+        k = searchsortedfirst(z_old, z)
+        if z == z_old[k]
+            @views u_new[:, j] .= u_old[:, k]
+        elseif z == (z_old[k-1] + z_old[k])/2
+            # Use the same arithmetic as _refine_flame! for inserted midpoints.
+            @views @. u_new[:, j] = (u_old[:, k-1] + u_old[:, k])/2
+        else
+            t = (z-z_old[k-1])/(z_old[k]-z_old[k-1])
+            @views @. u_new[:, j] = (1-t)*u_old[:, k-1] + t*u_old[:, k]
+        end
+    end
+    return u_new
 end
 
 function _continuation_workspace(u)
@@ -647,6 +667,9 @@ function save_continuation_checkpoint(path::AbstractString,f,point::CounterflowC
     param in (:fuel_mass_flux,:oxidizer_mass_flux,:pressure,:inlet_flux_scale) ||
         throw(ArgumentError("unsupported continuation checkpoint parameter"))
     isnothing(b.control_points) || throw(ArgumentError("two-point control checkpoint is unsupported"))
+    grid = isempty(point.grid) ? copy(b.grid) : copy(point.grid)
+    length(grid) == size(point.state, 2) || throw(DimensionMismatch("checkpoint grid/state length mismatch"))
+    length(grid) >= 5 && all(isfinite, grid) && all(>(0), diff(grid)) || throw(ArgumentError("invalid checkpoint grid"))
     d=Dict{String,Any}(
         "format_utf8"=>_continuation_bytes("arrhenius-counterflow-continuation-v1"),
         "kind_utf8"=>_continuation_bytes(_continuation_kind(f)),
@@ -654,14 +677,14 @@ function save_continuation_checkpoint(path::AbstractString,f,point::CounterflowC
         "mechanism_signature_utf8"=>_continuation_bytes(_continuation_mechanism_signature(f)),
         "species_names_utf8"=>_continuation_bytes(join(f.gas.species_names,"\n")),
         "boundary_signature_utf8"=>_continuation_bytes(_continuation_boundary_signature(f)),
-        "grid"=>copy(b.grid),"state"=>copy(point.state),"tangent_state"=>copy(point.tangent_state),
+        "grid"=>grid,"state"=>copy(point.state),"tangent_state"=>copy(point.tangent_state),
         "parameter_value"=>[point.parameter],"tangent_parameter"=>[point.tangent_parameter],
         "arclength"=>[point.arclength],"next_step"=>[point.next_step],
         "minimum_step"=>[point.minimum_step],"maximum_step"=>[point.maximum_step],
         "parameter_scale"=>[point.parameter_scale],"state_scale"=>[point.state_scale],
         "pressure"=>[point.pressure],"fuel_mass_flux"=>[point.fuel_mass_flux],
         "oxidizer_mass_flux"=>[point.oxidizer_mass_flux],"inlet_flux_base"=>collect(point.inlet_flux_base))
-    if !isnothing(point.linearization)
+    if !isnothing(point.linearization) && size(point.linearization[1]) == size(point.state)
         u, p, age = point.linearization
         d["chord_state"] = u
         d["chord_parameter"] = [p]
@@ -716,7 +739,84 @@ function _continuation_point(f,p,u,rn,arc,turn,tu,tp,step,mind,maxd,qs,ss,fb,jac
     CounterflowContinuationPoint(Float64(p),maximum(temperature(f)),strain,copy(u),
         Float64(rn),Float64(arc),Bool(turn),copy(tu),Float64(tp),Float64(step),Float64(mind),Float64(maxd),Float64(qs),Float64(ss),
         b.pressure,b.fuel_mass_flux,b.oxidizer_mass_flux,fb,
-        jac.valid ? (jac.reference..., jac.age) : nothing)
+        jac.valid && !isnothing(jac.reference) && size(jac.reference[1]) == size(u) ?
+            (jac.reference..., jac.age) : nothing, copy(b.grid))
+end
+
+function _continuation_project!(f, old_workspace, stats, p, tu, tp, parameter, qs, ss;
+        tolerance, maxiters, analytic, fluxbase, jacobian_age, residual_norm, direction, parameter_scale)
+    u = copy(f.state)
+    weights = _continuation_weights!(Vector{Float64}(undef, size(u,1)), u, ss)
+    nt = _continuation_norm(tu, tp, weights, qs)
+    tu ./= nt
+    tp /= nt
+    # A pass can insert and prune the same number of nodes. Keep the old
+    # workspace and its factorization intact until the new mesh is certified.
+    w = _counterflow_workspace(f)
+    w === old_workspace && (w = CounterflowWorkspace(f))
+    work = _continuation_workspace(u)
+    jac = _ContinuationJacobian(nothing, w.pivots, false, false, 0, false)
+    corrected = _continuation_correct!(f, w, work, stats, jac, u, p, tu, tp,
+        parameter, weights, qs, 0.0; tolerance, maxiters, analytic, fluxbase, jacobian_age, residual_norm)
+    isnothing(corrected) && return nothing
+    u, p, rn, _ = corrected
+    _continuation_set_parameter!(f, parameter, p, fluxbase)
+    _continuation_base(f).state = copy(u)
+    counterflow_residual!(work.r, f, u, w)
+    initial_factor = _continuation_build!(jac, f, w, stats, u, p, work.r, 2size(u,1)-1, analytic, jacobian_age)
+    isnothing(initial_factor) && return nothing
+    scaled_limit = residual_norm === :scaled ? tolerance : min(tolerance, 1e-11)
+    certified = (residual_norm !== :scaled && rn <= tolerance) ||
+        (residual_norm !== :inf && _continuation_scaled_residual(work.r, w.scratch.residual_scales) <= scaled_limit)
+    certified || return nothing
+
+    _continuation_weights!(weights, u, ss)
+    isnothing(parameter_scale) && (qs = max(abs(p), 1.))
+    tu_new, tp_new = _continuation_tangent!(f, w, work, stats, u, p, parameter, weights, qs;
+        analytic, fluxbase, direction, jacobian_age, initial_factor, jac)
+    nt = _continuation_norm(tu, tp, weights, qs)
+    tu ./= nt
+    tp /= nt
+    _continuation_covector!(work.cu, tu, weights)
+    orient = dot(tu_new, work.cu) + tp_new*tp/qs^2
+    threshold = eps() * max(1., abs(orient))
+    flip = orient < -threshold
+    if abs(orient) <= threshold
+        raw = dot(tu_new, tu)
+        flip = raw < 0 || (iszero(raw) && !iszero(tp) && sign(tp_new) != sign(tp))
+    end
+    if flip
+        tu_new .*= -1
+        tp_new = -tp_new
+    end
+    return copy(u), p, rn, tu_new, tp_new, w, work, jac, weights, qs
+end
+
+function _continuation_regrid!(f, stats, point, parameter, ss, regrid_passes, criteria;
+        fluxbase, options...)
+    b = _continuation_base(f)
+    regridded = false
+    for _ in 1:regrid_passes
+        u, p, _, tu, tp, w, _, _, _, qs = point
+        saved_grid, saved_state, saved_anchor = copy(b.grid), copy(u), b.anchor
+        mf, mo, ctrl = b.fuel_mass_flux, b.oxidizer_mass_flux, b.control_points
+        _refine_flame!(b; criteria...) || break
+        interpolated = _continuation_interpolate_state(saved_grid, tu, b.grid)
+        projected = _continuation_project!(f, w, stats, p, interpolated, tp, parameter, qs, ss;
+            fluxbase, options...)
+        if isnothing(projected)
+            b.grid, b.anchor, b.state = saved_grid, saved_anchor, saved_state
+            b.fuel_mass_flux, b.oxidizer_mass_flux, b.control_points = mf, mo, ctrl
+            _invalidate_counterflow_jacobian!(b)
+            _continuation_set_parameter!(f, parameter, p, fluxbase)
+            stats.regrid_failures += 1
+            return point, regridded, true
+        end
+        point = projected
+        stats.regrids += 1
+        regridded = true
+    end
+    return point, regridded, false
 end
 
 function _continuation_stop(point, min_temperature, parameter_bounds)
@@ -731,7 +831,10 @@ end
 """
     pseudo_arclength!(f; parameter, steps=40, ds=0.05, tolerance=1e-8, residual_norm=:auto, ...)
 
-Trace or restart a fixed-grid counterflow branch with a bordered Newton corrector.
+Trace or restart a counterflow branch with a bordered Newton corrector.
+The grid stays fixed by default. With `refine_grid=true`, check the grid every
+`regrid_interval=1` accepted steps and make up to `regrid_passes=1` passes
+(range 1–4). Each changed grid gets a zero-arclength bordered correction.
 The state contribution to arclength is a weighted RMS over all grid unknowns.
 Component weights and the default parameter scale follow each accepted state.
 Supply `parameter_scale` to fix the parameter scale throughout a call.
@@ -745,12 +848,20 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
         tolerance=1e-8,residual_norm::Symbol=:auto,max_corrector_iters=18,parameter_scale=nothing,state_scale=nothing,analytic=true,direction=1,
         jacobian_age::Int=5, target_corrector_iters::Int=5, stop_after_turning_points::Union{Nothing,Int}=nothing,
         steps_after_turning_point::Int=0, min_temperature::Union{Nothing,Real}=nothing,
-        parameter_bounds::Union{Nothing,Tuple{Real,Real}}=nothing)
+        parameter_bounds::Union{Nothing,Tuple{Real,Real}}=nothing,
+        refine_grid::Bool=false, ratio=4., slope=.1, curve=.2, prune=.05, max_points=1200,
+        regrid_interval::Int=1, regrid_passes::Int=1)
     (f isa CounterflowDiffusionFlame || f isa CounterflowPremixedFlame || f isa CounterflowTwinPremixedFlame) ||
         throw(ArgumentError("pseudo-arclength is implemented for diffusion, opposed premixed, and twin premixed flames"))
     residual_norm in (:auto, :scaled, :inf) || throw(ArgumentError("residual_norm must be :auto, :scaled, or :inf"))
     jacobian_age >= 0 || throw(ArgumentError("jacobian_age must be nonnegative"))
     target_corrector_iters >= 1 || throw(ArgumentError("target_corrector_iters must be positive"))
+    regrid_interval >= 1 || throw(ArgumentError("regrid_interval must be positive"))
+    1 <= regrid_passes <= 4 || throw(ArgumentError("regrid_passes must be in 1:4"))
+    if refine_grid
+        _check_counterflow_refine_criteria(ratio, slope, curve, prune)
+        max_points >= 5 || throw(ArgumentError("max_points must be at least 5"))
+    end
     max_corrector_iters >= 1 || throw(ArgumentError("max_corrector_iters must be positive"))
     isnothing(stop_after_turning_points) || stop_after_turning_points >= 1 ||
         throw(ArgumentError("stop_after_turning_points must be positive"))
@@ -771,6 +882,8 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
         (f.control_points[2]-p0,f.control_points[4]-p0) : nothing
     baseparam=parameter===:inlet_flux_scale ? fb : controlbase
     u0=copy(f.state)
+    z0 = copy(b.grid)
+    anchor0 = b.anchor
     qs=isnothing(parameter_scale) ? (isnothing(saved) ? max(abs(p0),1.) : saved.parameter_scale) : Float64(parameter_scale)
     ss=isnothing(state_scale) ? (isnothing(saved) ? 1. : saved.state_scale) : Float64(state_scale)
     isfinite(qs) && qs>0 || throw(ArgumentError("parameter_scale must be positive and finite"))
@@ -824,6 +937,8 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
         end
         lastsign = sign(tp)
         since_turn = 0
+        consecutive_regrid_failures = 0
+        regrid_disabled = false
         push!(pts,_continuation_point(f,p0,u0,rn0,arc,false,tu,tp,step,mind,maxd,qs,ss,fb,jac))
         reason = _continuation_stop(pts[end], min_temperature, parameter_bounds)
         while reason === :steps && stats.accepted_steps < steps
@@ -855,17 +970,35 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
             isnothing(parameter_scale) && (qs = max(abs(p1), 1.))
             nt = _continuation_norm(du, dp, weights, qs)
             isfinite(nt) && nt > 0 || error("degenerate pseudo-arclength secant")
-            tu .= du ./ nt
+            tu = du ./ nt
             tp = dp/nt
             arc += step
             step = clamp(step*clamp(sqrt(target_corrector_iters/nit), 0.7, 1.25), mind, maxd)
             _continuation_set_parameter!(f,parameter,p1,baseparam)
-            f.state .= u1
+            b.state = copy(u1)
+            next_accepted = stats.accepted_steps + 1
+            if refine_grid && !regrid_disabled && next_accepted % regrid_interval == 0
+                point = (u1, p1, rn, tu, tp, w, work, jac, weights, qs)
+                point, regridded, failed = _continuation_regrid!(f, stats, point, parameter, ss,
+                    regrid_passes, (; ratio, slope, curve, prune, max_points);
+                    tolerance, maxiters=max_corrector_iters, analytic, fluxbase=baseparam,
+                    jacobian_age, residual_norm, direction, parameter_scale)
+                u1, p1, rn, tu, tp, w, work, jac, weights, qs = point
+                regridded && (consecutive_regrid_failures = 0)
+                if failed
+                    consecutive_regrid_failures += 1
+                    regrid_disabled = consecutive_regrid_failures >= max(3, regrid_interval)
+                end
+                _continuation_set_parameter!(f, parameter, p1, baseparam)
+                b.state = copy(u1)
+            end
             push!(pts,_continuation_point(f,p1,u1,rn,arc,turn,tu,tp,step,mind,maxd,qs,ss,fb,jac))
             stats.accepted_steps += 1
             stats.turning_points += turn
             since_turn = turn ? 0 : since_turn+1
-            copyto!(u0,u1)
+            u0 = copy(u1)
+            z0 = copy(b.grid)
+            anchor0 = b.anchor
             p0 = p1
             reason = _continuation_stop(pts[end], min_temperature, parameter_bounds)
             if reason === :steps && !isnothing(stop_after_turning_points) &&
@@ -875,10 +1008,15 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
         end
         stats.termination_reason = reason
     finally
-        w.jac_valid=false
-        _continuation_set_parameter!(f, parameter, p0, baseparam)
-        f.state .= u0
-        f.converged = true
+        b.grid = z0
+        b.anchor = anchor0
+        b.state = copy(u0)
+        _invalidate_counterflow_jacobian!(b)
+        w.jac_valid = false
+        if isfinite(p0) && p0 > 0
+            _continuation_set_parameter!(f, parameter, p0, baseparam)
+        end
+        b.converged = true
         lock(_CONTINUATION_STATS_LOCK) do
             _CONTINUATION_STATS[b] = stats
         end

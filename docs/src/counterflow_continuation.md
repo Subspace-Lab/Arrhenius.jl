@@ -32,7 +32,7 @@ For a fixed-grid H₂/O₂ trace, run `example/flames/counterflow_two_point_cont
 
 ## Pseudo-arclength continuation
 
-`pseudo_arclength!` follows a converged diffusion, opposed premixed, or twin premixed flame on its current grid. Each point stores its state, residual infinity norm, peak temperature, maximum strain rate, and an oriented tangent. The initial tangent comes from the linearized flame equations. Subsequent steps use the secant between accepted points.
+`pseudo_arclength!` follows a converged diffusion, opposed premixed, or twin premixed flame. The grid stays fixed by default. Each point stores its grid, state, residual infinity norm, peak temperature, maximum strain rate, and an oriented tangent. The initial tangent comes from the linearized flame equations. Subsequent steps use the secant on the grid of the accepted step.
 
 ```julia
 curve = pseudo_arclength!(flame; parameter=:inlet_flux_scale, direction=1,
@@ -55,6 +55,12 @@ Startup first checks the raw residual. If this exceeds tolerance, `:auto` checks
 
 The usual bordered solve uses two band backsolves and a scalar Schur complement. Near a simple fold, cancellation can spoil that elimination even when the bordered matrix is well conditioned. The fallback uses Chan's deflated block elimination. It estimates one left and one right singular vector, solves along the complementary directions, and restores the missing direction and parameter correction through a pivoted two-by-two system. For an exact zero pivot it uses a shifted band factor for the inverse solves and the original Jacobian for products and residuals. It applies one refinement step if the bordered residual relative to the right-hand side exceeds `1e-11`. [Chan (1984)](https://doi.org/10.1137/0905009).
 
+### Adaptive grids
+
+With `refine_grid=true`, the driver checks every `regrid_interval` accepted advances (default 1) using `ratio=4.`, `slope=.1`, `curve=.2`, `prune=.05`, and `max_points=1200`. Each check runs up to `regrid_passes` passes (1–4, default 1) and stops when the refiner leaves the grid unchanged. After each change, a zero-arclength bordered correction brings the interpolated state back onto the solution branch. A fresh Jacobian certifies the residual and supplies the new tangent. The tangent follows the interpolated secant in the updated metric. Near a zero inner product, the unweighted state inner product breaks the tie, followed by the parameter direction.
+
+A failed correction or residual check restores the accepted solution on the preceding grid. After `max(3, regrid_interval)` consecutive failed passes, the remaining trace uses its last good grid. A successful pass resets the failure streak. A grid-size overflow propagates and restores the last returned point's grid, state and parameter. Species values remain unconstrained during Newton iterations, as in the existing flame residual policy.
+
 ### Step size, termination, and statistics
 
 After acceptance the step multiplier is `sqrt(target_corrector_iters / iterations)`, limited to `[0.7, 1.25]`. The default target is five. The next step stays within `[min_ds, max_ds]`. A failed attempt halves the step down to `min_ds`. Failure at that minimum raises an error with the flame at its last accepted state. The bounded step adaptation and limit-point stop follow the engineering uses of arc-length control. [ANSYS ARCLEN](https://ansyshelp.ansys.com/public/Views/Secured/corp/v252/en/ans_cmd/Hlp_C_ARCLEN.html) and [ARCTRM](https://ansyshelp.ansys.com/public/Views/Secured/corp/v252/en/ans_cmd/Hlp_C_ARCTRM.html).
@@ -70,7 +76,11 @@ Temperature and parameter checks also apply to the initial point. A stop returns
 
 `continuation_stats(flame)` returns a named tuple for the most recent trace, including attempts that ended at the minimum step. `steps` counts attempts and equals `accepted_steps + rejected_steps`. `corrector_iters` counts corrector iterations including the final convergence check. `jacobian_evals` counts flame Jacobian builds, `linear_solves` counts band backsolves including tangent initialization and deflation, and `deflated_solves` counts calls to the bordered fallback. `turning_points` counts sign changes during this call. The normal termination reasons are `:steps`, `:turning_points`, `:min_temperature`, and `:parameter_bounds`. A failed minimum step records `:min_ds`. Other errors raised during tracing record `:error`. Before the first trace, counters are zero and the reason is `:not_run`.
 
+The step multiplier uses only the corrector iterations for the arclength advance. Total iteration, Jacobian, and linear-solve counts include remeshing work. `regrids` counts certified grid changes and `regrid_failures` counts rolled-back passes. Turning-point detection uses the parameter increment before remeshing. Temperature and parameter bounds are checked on the returned point after remeshing. Restart begins a new refinement interval and failure streak.
+
 ### Checkpoint and restart
+
+Each arclength point owns its grid. Saving an earlier point uses that point's grid and state. The `regrids` and `regrid_failures` fields of `continuation_stats` count work within the trace. On premixed wrappers, `solver_stats(flame).regrids` describes the flame solve separately.
 
 Use `save_continuation_checkpoint(path, flame, point; parameter)` to save the grid, state, parameter, physical tangent, arclength, next step, and metric scales. Resume with `pseudo_arclength!(flame; restart=path, steps=...)`. The v1 loader verifies mechanism, flame kind, species order, and boundary conditions. Checkpoints support pressure and inlet-flux continuation with two-point control disabled. Pass any desired stopping options again on restart. See `example/flames/counterflow_pseudo_arclength.jl`.
 
