@@ -1,5 +1,16 @@
 using Test, Arrhenius, NPZ
 
+@testset "Continuation grid interpolation" begin
+    z = [0., 2., 5., 8.]
+    u = [z'; (3 .* z .- 1)']
+    u[1,1] = -0.0
+    interp(x) = Arrhenius._continuation_interpolate_state(z, u, x)
+    @test isequal(interp(z), u)
+    @test interp([1., 3.5]) == (u[:,1:2] + u[:,2:3])/2
+    @test isequal(interp(z[[1,3,4]]), u[:,[1,3,4]])
+    @test interp([.5, 4.]) ≈ [.5 4.; .5 11.]
+end
+
 @testset "counterflow pseudo-arclength continuation" begin
     mechanism=joinpath(dirname(pathof(Arrhenius)),"..","mechanism","h2o2.yaml")
     if isfile(mechanism*".npz")
@@ -33,6 +44,7 @@ using Test, Arrhenius, NPZ
             weak_flame=mktempdir() do dir
                 checkpoint=joinpath(dir,"counterflow-continuation.npz")
                 save_continuation_checkpoint(checkpoint,f,curve[2];parameter=:inlet_flux_scale)
+                @test curve[2].grid == grid && curve[2].grid !== f.grid
                 @test String(NPZ.npzread(checkpoint)["format_utf8"])=="arrhenius-counterflow-continuation-v1"
                 f2=CounterflowDiffusionFlame(gas;fuel="H2:1",oxidizer="O2:1",
                     mdot_fuel=.5,mdot_oxidizer=3.,T_oxidizer=500.,width=.018,grid)

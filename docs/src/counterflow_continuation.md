@@ -72,6 +72,8 @@ Temperature and parameter checks also apply to the initial point. A stop returns
 
 ### Checkpoint and restart
 
+Each arclength point owns its grid. Saving an earlier point uses that point's grid and state. The `regrids` and `regrid_failures` fields of `continuation_stats` count work within the trace. On premixed wrappers, `solver_stats(flame).regrids` describes the flame solve separately.
+
 Use `save_continuation_checkpoint(path, flame, point; parameter)` to save the grid, state, parameter, physical tangent, arclength, next step, and metric scales. Resume with `pseudo_arclength!(flame; restart=path, steps=...)`. The v1 loader verifies mechanism, flame kind, species order, and boundary conditions. Checkpoints support pressure and inlet-flux continuation with two-point control disabled. Pass any desired stopping options again on restart. See `example/flames/counterflow_pseudo_arclength.jl`.
 
 The v1 format restores the state and parameter scale and reconstructs component weights from the saved state. A point with a reusable chord also stores its linearization state, parameter and age. Restart rebuilds that band once to reproduce the next correction. Earlier v1 files start with a cold cache. Pass an explicit parameter scale again to keep it fixed in the resumed call. Older v1 tangents are normalized in the current metric. Later accepted points can differ from an uninterrupted run, particularly with large arc steps or when resuming across solver versions.

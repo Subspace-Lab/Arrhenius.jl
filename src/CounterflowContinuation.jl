@@ -24,9 +24,11 @@ struct CounterflowContinuationPoint
     inlet_flux_base::Tuple{Float64,Float64}
     # Reconstruct the same chord on restart without saving band matrices or pivots.
     linearization::Union{Nothing,Tuple{Matrix{Float64},Float64,Int}}
+    grid::Vector{Float64}
 end
 
-CounterflowContinuationPoint(args::Vararg{Any,18}) = CounterflowContinuationPoint(args..., nothing)
+CounterflowContinuationPoint(args::Vararg{Any,18}) = CounterflowContinuationPoint(args..., nothing, Float64[])
+CounterflowContinuationPoint(args::Vararg{Any,19}) = CounterflowContinuationPoint(args..., Float64[])
 
 function _continuation_factor!(w, bw, n)
     copyto!(w.jacobian, w.band)
@@ -378,6 +380,8 @@ Base.@kwdef mutable struct _ContinuationStats
     linear_solves::Int = 0
     deflated_solves::Int = 0
     turning_points::Int = 0
+    regrids::Int = 0
+    regrid_failures::Int = 0
     termination_reason::Symbol = :not_run
 end
 
@@ -391,7 +395,24 @@ function continuation_stats(f)
     end
     return (; steps=s.accepted_steps+s.rejected_steps, s.accepted_steps, s.rejected_steps,
             s.corrector_iters, s.jacobian_evals, s.linear_solves, s.deflated_solves,
-            s.turning_points, s.termination_reason)
+            s.turning_points, s.regrids, s.regrid_failures, s.termination_reason)
+end
+
+function _continuation_interpolate_state(z_old, u_old, z_new)
+    u_new = similar(u_old, size(u_old, 1), length(z_new))
+    for (j, z) in pairs(z_new)
+        k = searchsortedfirst(z_old, z)
+        if z == z_old[k]
+            @views u_new[:, j] .= u_old[:, k]
+        elseif z == (z_old[k-1] + z_old[k])/2
+            # Use the same arithmetic as _refine_flame! for inserted midpoints.
+            @views @. u_new[:, j] = (u_old[:, k-1] + u_old[:, k])/2
+        else
+            t = (z-z_old[k-1])/(z_old[k]-z_old[k-1])
+            @views @. u_new[:, j] = (1-t)*u_old[:, k-1] + t*u_old[:, k]
+        end
+    end
+    return u_new
 end
 
 function _continuation_workspace(u)
@@ -647,6 +668,9 @@ function save_continuation_checkpoint(path::AbstractString,f,point::CounterflowC
     param in (:fuel_mass_flux,:oxidizer_mass_flux,:pressure,:inlet_flux_scale) ||
         throw(ArgumentError("unsupported continuation checkpoint parameter"))
     isnothing(b.control_points) || throw(ArgumentError("two-point control checkpoint is unsupported"))
+    grid = isempty(point.grid) ? copy(b.grid) : copy(point.grid)
+    length(grid) == size(point.state, 2) || throw(DimensionMismatch("checkpoint grid/state length mismatch"))
+    length(grid) >= 5 && all(isfinite, grid) && all(>(0), diff(grid)) || throw(ArgumentError("invalid checkpoint grid"))
     d=Dict{String,Any}(
         "format_utf8"=>_continuation_bytes("arrhenius-counterflow-continuation-v1"),
         "kind_utf8"=>_continuation_bytes(_continuation_kind(f)),
@@ -654,14 +678,14 @@ function save_continuation_checkpoint(path::AbstractString,f,point::CounterflowC
         "mechanism_signature_utf8"=>_continuation_bytes(_continuation_mechanism_signature(f)),
         "species_names_utf8"=>_continuation_bytes(join(f.gas.species_names,"\n")),
         "boundary_signature_utf8"=>_continuation_bytes(_continuation_boundary_signature(f)),
-        "grid"=>copy(b.grid),"state"=>copy(point.state),"tangent_state"=>copy(point.tangent_state),
+        "grid"=>grid,"state"=>copy(point.state),"tangent_state"=>copy(point.tangent_state),
         "parameter_value"=>[point.parameter],"tangent_parameter"=>[point.tangent_parameter],
         "arclength"=>[point.arclength],"next_step"=>[point.next_step],
         "minimum_step"=>[point.minimum_step],"maximum_step"=>[point.maximum_step],
         "parameter_scale"=>[point.parameter_scale],"state_scale"=>[point.state_scale],
         "pressure"=>[point.pressure],"fuel_mass_flux"=>[point.fuel_mass_flux],
         "oxidizer_mass_flux"=>[point.oxidizer_mass_flux],"inlet_flux_base"=>collect(point.inlet_flux_base))
-    if !isnothing(point.linearization)
+    if !isnothing(point.linearization) && size(point.linearization[1]) == size(point.state)
         u, p, age = point.linearization
         d["chord_state"] = u
         d["chord_parameter"] = [p]
@@ -716,7 +740,8 @@ function _continuation_point(f,p,u,rn,arc,turn,tu,tp,step,mind,maxd,qs,ss,fb,jac
     CounterflowContinuationPoint(Float64(p),maximum(temperature(f)),strain,copy(u),
         Float64(rn),Float64(arc),Bool(turn),copy(tu),Float64(tp),Float64(step),Float64(mind),Float64(maxd),Float64(qs),Float64(ss),
         b.pressure,b.fuel_mass_flux,b.oxidizer_mass_flux,fb,
-        jac.valid ? (jac.reference..., jac.age) : nothing)
+        jac.valid && !isnothing(jac.reference) && size(jac.reference[1]) == size(u) ?
+            (jac.reference..., jac.age) : nothing, copy(b.grid))
 end
 
 function _continuation_stop(point, min_temperature, parameter_bounds)
@@ -771,6 +796,8 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
         (f.control_points[2]-p0,f.control_points[4]-p0) : nothing
     baseparam=parameter===:inlet_flux_scale ? fb : controlbase
     u0=copy(f.state)
+    z0 = copy(b.grid)
+    anchor0 = b.anchor
     qs=isnothing(parameter_scale) ? (isnothing(saved) ? max(abs(p0),1.) : saved.parameter_scale) : Float64(parameter_scale)
     ss=isnothing(state_scale) ? (isnothing(saved) ? 1. : saved.state_scale) : Float64(state_scale)
     isfinite(qs) && qs>0 || throw(ArgumentError("parameter_scale must be positive and finite"))
@@ -855,17 +882,19 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
             isnothing(parameter_scale) && (qs = max(abs(p1), 1.))
             nt = _continuation_norm(du, dp, weights, qs)
             isfinite(nt) && nt > 0 || error("degenerate pseudo-arclength secant")
-            tu .= du ./ nt
+            tu = du ./ nt
             tp = dp/nt
             arc += step
             step = clamp(step*clamp(sqrt(target_corrector_iters/nit), 0.7, 1.25), mind, maxd)
             _continuation_set_parameter!(f,parameter,p1,baseparam)
-            f.state .= u1
+            b.state = copy(u1)
             push!(pts,_continuation_point(f,p1,u1,rn,arc,turn,tu,tp,step,mind,maxd,qs,ss,fb,jac))
             stats.accepted_steps += 1
             stats.turning_points += turn
             since_turn = turn ? 0 : since_turn+1
-            copyto!(u0,u1)
+            u0 = copy(u1)
+            z0 = copy(b.grid)
+            anchor0 = b.anchor
             p0 = p1
             reason = _continuation_stop(pts[end], min_temperature, parameter_bounds)
             if reason === :steps && !isnothing(stop_after_turning_points) &&
@@ -875,10 +904,15 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
         end
         stats.termination_reason = reason
     finally
-        w.jac_valid=false
-        _continuation_set_parameter!(f, parameter, p0, baseparam)
-        f.state .= u0
-        f.converged = true
+        b.grid = z0
+        b.anchor = anchor0
+        b.state = copy(u0)
+        _invalidate_counterflow_jacobian!(b)
+        w.jac_valid = false
+        if isfinite(p0) && p0 > 0
+            _continuation_set_parameter!(f, parameter, p0, baseparam)
+        end
+        b.converged = true
         lock(_CONTINUATION_STATS_LOCK) do
             _CONTINUATION_STATS[b] = stats
         end
