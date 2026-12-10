@@ -22,7 +22,11 @@ struct CounterflowContinuationPoint
     fuel_mass_flux::Float64
     oxidizer_mass_flux::Float64
     inlet_flux_base::Tuple{Float64,Float64}
+    # Reconstruct the same chord on restart without saving band matrices or pivots.
+    linearization::Union{Nothing,Tuple{Matrix{Float64},Float64,Int}}
 end
+
+CounterflowContinuationPoint(args::Vararg{Any,18}) = CounterflowContinuationPoint(args..., nothing)
 
 function _continuation_factor!(w, bw, n)
     copyto!(w.jacobian, w.band)
@@ -447,46 +451,103 @@ function _continuation_newton_step!(s, work, w, piv, shifted, bw, cp, g)
     return _continuation_deflated_step!(s, work, w, piv, bw, fvec, cp, -g)
 end
 
-function _continuation_correct!(f, w, work, s, u0, p0, tu, tp, parameter, weights, qscale, ds;
-        tolerance, maxiters, analytic, fluxbase, jacobian_age)
+mutable struct _ContinuationJacobian
+    reference::Union{Nothing,Tuple{Matrix{Float64},Float64}}
+    piv::Vector{LinearAlgebra.BlasInt}
+    shifted::Bool
+    valid::Bool
+    age::Int
+    scales_valid::Bool
+end
+
+function _continuation_factor_cache!(jac, w, bw, u, p, jacobian_age)
+    factor = _continuation_factor!(w, bw, length(u))
+    jac.valid = false
+    jac.age = 0
+    isnothing(factor) && return nothing
+    jac.piv, jac.shifted = factor
+    # A shifted inverse belongs to this DBE solve only, including at startup.
+    jac.valid = jacobian_age > 0 && !jac.shifted
+    jac.reference = jac.valid ? (copy(u), p) : nothing
+    return factor
+end
+
+function _continuation_build!(jac, f, w, s, u, p, r, bw, analytic, jacobian_age)
+    _counterflow_jacobian!(f, u, w, r; analytic)
+    s.jacobian_evals += 1
+    factor = _continuation_factor_cache!(jac, w, bw, u, p, jacobian_age)
+    _counterflow_residual_scales!(w.scratch.residual_scales, w.jacobian, u, bw)
+    jac.scales_valid = true
+    return factor
+end
+
+_continuation_scaled_residual(r, scales) = maximum(i -> abs(r[i])/scales[i], eachindex(r))
+
+function _continuation_weights!(weights, u, ss)
+    for k in axes(u, 1)
+        weights[k] = ss * max(0.05 * maximum(abs, @view(u[k,:])), 1e-7)
+    end
+    return weights
+end
+
+function _continuation_norm(du, dp, weights, qs)
+    squared = 0.0
+    @inbounds for j in axes(du,2), k in axes(du,1)
+        squared += abs2(du[k,j] / weights[k])
+    end
+    return sqrt(squared / length(du) + (dp/qs)^2)
+end
+
+function _continuation_covector!(cu, tu, weights)
+    n = length(tu)
+    @. cu = (tu / weights^2) / n
+    return cu
+end
+
+function _continuation_correct!(f, w, work, s, jac, u0, p0, tu, tp, parameter, weights, qscale, ds;
+        tolerance, maxiters, analytic, fluxbase, jacobian_age, residual_norm)
     (; u, trial, pred, cu, r, fp, rhs) = work
     @. pred = u0 + ds*tu
     ppred = p0 + ds*tp
     isfinite(ppred) && ppred > 0 && all(isfinite, pred) && all(>(0), @view(pred[1,:])) || return nothing
     copyto!(u, pred)
     p = ppred
-    @. cu = tu / weights^2
+    _continuation_covector!(cu, tu, weights)
     cp = tp/qscale^2
     bw = 2size(u,1)-1
-    jac_age::Int = 0
-    piv = w.pivots
-    shifted = false
+    scales = w.scratch.residual_scales
+    gtol = tolerance*max(1.,ds)
+    last_step_norm = Inf
     for it in 1:maxiters
         s.corrector_iters += 1
-        refresh = it == 1 || jac_age == 0 || jac_age >= jacobian_age
+        refresh = !jac.valid || jac.age >= jacobian_age
         while true
             _continuation_set_parameter!(f, parameter, p, fluxbase)
             counterflow_residual!(r, f, u, w)
             rn = norm(r, Inf)
             g = _continuation_constraint(u, p, pred, ppred, cu, cp)
-            rn <= tolerance && abs(g) <= tolerance*max(1.,ds) && return (u,p,rn,it)
+            residual_norm !== :scaled && rn <= tolerance && abs(g) <= gtol && return (u,p,rn,it)
             if refresh
-                _counterflow_jacobian!(f, u, w, r; analytic)
-                s.jacobian_evals += 1
-                factor = _continuation_factor!(w, bw, length(u))
-                isnothing(factor) && return nothing
-                piv, shifted = factor
-                jac_age = 0
+                isnothing(_continuation_build!(jac, f, w, s, u, p, r, bw, analytic, jacobian_age)) && return nothing
+            end
+            scaled = residual_norm !== :inf && jac.scales_valid
+            measure = scaled ? _continuation_scaled_residual(r, scales) : rn
+            auto_small = residual_norm === :auto && scaled && measure <= min(tolerance,1e-11) && abs(g) <= gtol
+            if (residual_norm === :scaled && scaled && measure <= tolerance && abs(g) <= gtol) ||
+                    (auto_small && last_step_norm <= tolerance)
+                return (u,p,rn,it)
             end
             _continuation_fp!(fp, r, f, w, u, p, parameter, fluxbase)
             dp = try
-                _continuation_newton_step!(s, work, w, piv, shifted, bw, cp, g)
+                _continuation_newton_step!(s, work, w, jac.piv, jac.shifted, bw, cp, g)
             catch err
                 err isa SingularException || rethrow()
                 NaN
             end
             du = reshape(rhs, size(u))
-            merit_prev = hypot(rn, g)
+            step_norm = residual_norm === :auto ? _continuation_norm(du, dp, weights, qscale) : Inf
+            auto_small && step_norm <= tolerance && return (u,p,rn,it)
+            merit_prev = hypot(measure, g)
             accepted = false
             alpha = 1.0
             for _ in 1:8
@@ -496,12 +557,16 @@ function _continuation_correct!(f, w, work, s, u0, p0, tu, tp, parameter, weight
                     _continuation_set_parameter!(f, parameter, pn, fluxbase)
                     counterflow_residual!(fp, f, trial, w)
                     gn = _continuation_constraint(trial, pn, pred, ppred, cu, cp)
-                    merit_new = hypot(norm(fp,Inf), gn)
+                    trial_measure = scaled ? _continuation_scaled_residual(fp, scales) : norm(fp,Inf)
+                    merit_new = hypot(trial_measure, gn)
                     if merit_new < merit_prev
                         copyto!(u, trial)
                         p = pn
-                        stalled = jac_age > 0 && merit_new > 0.5*merit_prev
-                        jac_age = stalled ? 0 : jac_age+1
+                        last_step_norm = alpha*step_norm
+                        if !refresh
+                            jac.age += 1
+                            merit_new > 0.5*merit_prev && (jac.valid = false)
+                        end
                         accepted = true
                         break
                     end
@@ -517,13 +582,13 @@ function _continuation_correct!(f, w, work, s, u0, p0, tu, tp, parameter, weight
 end
 
 function _continuation_tangent!(f, w, work, s, u, p, parameter, weights, qscale;
-        analytic, fluxbase, direction)
+        analytic, fluxbase, direction, jacobian_age=0, initial_factor=nothing,
+        jac=_ContinuationJacobian(nothing, w.pivots, false, false, 0, false))
     try
         (; r, fp, z) = work
         bw = 2size(u,1)-1
-        _counterflow_jacobian!(f, u, w, r; analytic)
-        s.jacobian_evals += 1
-        factor = _continuation_factor!(w, bw, length(u))
+        factor = isnothing(initial_factor) ?
+            _continuation_build!(jac, f, w, s, u, p, r, bw, analytic, jacobian_age) : initial_factor
         isnothing(factor) && error("initial continuation tangent has a singular Jacobian even after shifting")
         piv, shifted = factor
         _continuation_fp!(fp, r, f, w, u, p, parameter, fluxbase)
@@ -550,7 +615,7 @@ function _continuation_tangent!(f, w, work, s, u, p, parameter, weights, qscale;
         else
             du = reshape(-direction .* z, size(u))
         end
-        nt = sqrt(sum(abs2, du ./ weights) + (tp/qscale)^2)
+        nt = _continuation_norm(du, tp, weights, qscale)
         du ./= nt
         return du, tp/nt
     finally
@@ -596,6 +661,12 @@ function save_continuation_checkpoint(path::AbstractString,f,point::CounterflowC
         "parameter_scale"=>[point.parameter_scale],"state_scale"=>[point.state_scale],
         "pressure"=>[point.pressure],"fuel_mass_flux"=>[point.fuel_mass_flux],
         "oxidizer_mass_flux"=>[point.oxidizer_mass_flux],"inlet_flux_base"=>collect(point.inlet_flux_base))
+    if !isnothing(point.linearization)
+        u, p, age = point.linearization
+        d["chord_state"] = u
+        d["chord_parameter"] = [p]
+        d["chord_age"] = [age]
+    end
     npzwrite(path,d); path
 end
 
@@ -624,20 +695,28 @@ function restore_continuation_checkpoint!(f,path::AbstractString)
     param===:inlet_flux_scale && !all(>(0),fb) && throw(ArgumentError("positive inlet-flux baseline required for proportional scaling"))
     pressure=only(a["pressure"]); mf=only(a["fuel_mass_flux"]); mo=only(a["oxidizer_mass_flux"])
     (isfinite(pressure)&&pressure>0&&isfinite(mf)&&mf>0&&isfinite(mo)&&mo>=0) || throw(ArgumentError("invalid checkpoint flame parameters"))
+    linearization = if haskey(a, "chord_state")
+        ref = Matrix{Float64}(a["chord_state"])
+        rp, age = only(a["chord_parameter"]), only(a["chord_age"])
+        size(ref) == size(u) && all(isfinite,ref) && isfinite(rp) && rp > 0 && age isa Integer && age >= 0 ||
+            throw(ArgumentError("invalid checkpoint Jacobian reference"))
+        (ref, Float64(rp), Int(age))
+    end
     b.grid=z; b.state=u; b.pressure=pressure; b.fuel_mass_flux=mf; b.oxidizer_mass_flux=mo; b.converged=true
     _invalidate_counterflow_jacobian!(b)
     return (parameter=param,parameter_value=Float64(p),tangent_state=tu,tangent_parameter=Float64(tp),
         arclength=Float64(arc),next_step=Float64(step),min_ds=Float64(mind),max_ds=Float64(maxd),
-        parameter_scale=Float64(qs),state_scale=Float64(ss),inlet_flux_base=fb)
+        parameter_scale=Float64(qs),state_scale=Float64(ss),inlet_flux_base=fb,linearization=linearization)
 end
 
-function _continuation_point(f,p,u,rn,arc,turn,tu,tp,step,mind,maxd,qs,ss,fb)
+function _continuation_point(f,p,u,rn,arc,turn,tu,tp,step,mind,maxd,qs,ss,fb,jac)
     b=_continuation_base(f)
     strain=(f isa CounterflowDiffusionFlame && !isnothing(f.control_points)) ?
         _two_point_max_strain_rate(f,u) : _continuation_strain_rate(f,u)
     CounterflowContinuationPoint(Float64(p),maximum(temperature(f)),strain,copy(u),
         Float64(rn),Float64(arc),Bool(turn),copy(tu),Float64(tp),Float64(step),Float64(mind),Float64(maxd),Float64(qs),Float64(ss),
-        b.pressure,b.fuel_mass_flux,b.oxidizer_mass_flux,fb)
+        b.pressure,b.fuel_mass_flux,b.oxidizer_mass_flux,fb,
+        jac.valid ? (jac.reference..., jac.age) : nothing)
 end
 
 function _continuation_stop(point, min_temperature, parameter_bounds)
@@ -649,14 +728,27 @@ function _continuation_stop(point, min_temperature, parameter_bounds)
     return :steps
 end
 
-"""Trace or restart a fixed-grid branch with a bordered pseudo-arclength Newton corrector."""
+"""
+    pseudo_arclength!(f; parameter, steps=40, ds=0.05, tolerance=1e-8, residual_norm=:auto, ...)
+
+Trace or restart a fixed-grid counterflow branch with a bordered Newton corrector.
+The state contribution to arclength is a weighted RMS over all grid unknowns.
+Component weights and the default parameter scale follow each accepted state.
+Supply `parameter_scale` to fix the parameter scale throughout a call.
+
+`:auto` accepts the raw infinity norm or a small row-scaled residual with a small
+Newton correction. `:inf` requires the raw norm, and `:scaled` requires the
+row-scaled norm in the corrector. All modes also enforce the hyperplane constraint.
+Each point reports the raw infinity norm. Set `jacobian_age=0` for full Newton.
+"""
 function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothing,min_ds=nothing,max_ds=nothing,
-        tolerance=1e-8,max_corrector_iters=18,parameter_scale=nothing,state_scale=nothing,analytic=true,direction=1,
+        tolerance=1e-8,residual_norm::Symbol=:auto,max_corrector_iters=18,parameter_scale=nothing,state_scale=nothing,analytic=true,direction=1,
         jacobian_age::Int=5, target_corrector_iters::Int=5, stop_after_turning_points::Union{Nothing,Int}=nothing,
         steps_after_turning_point::Int=0, min_temperature::Union{Nothing,Real}=nothing,
         parameter_bounds::Union{Nothing,Tuple{Real,Real}}=nothing)
     (f isa CounterflowDiffusionFlame || f isa CounterflowPremixedFlame || f isa CounterflowTwinPremixedFlame) ||
         throw(ArgumentError("pseudo-arclength is implemented for diffusion, opposed premixed, and twin premixed flames"))
+    residual_norm in (:auto, :scaled, :inf) || throw(ArgumentError("residual_norm must be :auto, :scaled, or :inf"))
     jacobian_age >= 0 || throw(ArgumentError("jacobian_age must be nonnegative"))
     target_corrector_iters >= 1 || throw(ArgumentError("target_corrector_iters must be positive"))
     max_corrector_iters >= 1 || throw(ArgumentError("max_corrector_iters must be positive"))
@@ -687,30 +779,60 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
     mind=Float64(isnothing(min_ds) ? (isnothing(saved) ? step/16 : saved.min_ds) : min_ds)
     maxd=Float64(isnothing(max_ds) ? (isnothing(saved) ? 2step : saved.max_ds) : max_ds)
     isfinite(step) && 0<mind<=step<=maxd || throw(ArgumentError("require 0<min_ds<=ds<=max_ds"))
-    weights=ss .* [max(.05*maximum(abs,@view(u0[k,:])),1e-7) for k in axes(u0,1)]
+    weights = _continuation_weights!(Vector{Float64}(undef, size(u0,1)), u0, ss)
     w = _counterflow_workspace(f)
     work = _continuation_workspace(u0)
+    jac = _ContinuationJacobian(nothing, w.pivots, false, false, 0, false)
     stats = _ContinuationStats(termination_reason=:error)
     pts = CounterflowContinuationPoint[]
     try
         _continuation_set_parameter!(f, parameter, p0, baseparam)
         counterflow_residual!(work.r, f, u0, w)
         rn0 = norm(work.r, Inf)
-        rn0 <= tolerance || throw(ArgumentError("initial/restart residual $rn0 exceeds tolerance $tolerance"))
+        initial_factor = nothing
+        if !(rn0 <= tolerance)
+            residual_norm === :inf && throw(ArgumentError("initial/restart residual $rn0 exceeds tolerance $tolerance"))
+            initial_factor = _continuation_build!(jac, f, w, stats, u0, p0, work.r, 2size(u0,1)-1, analytic, jacobian_age)
+            scaled_rn0 = _continuation_scaled_residual(work.r, w.scratch.residual_scales)
+            startup_tol = residual_norm === :scaled ? tolerance : min(tolerance,1e-10)
+            scaled_rn0 <= startup_tol || throw(ArgumentError("initial/restart scaled residual $scaled_rn0 exceeds $startup_tol (raw residual $rn0)"))
+            isnothing(initial_factor) && isnothing(saved) && error("initial continuation tangent has a singular Jacobian even after shifting")
+        end
         if isnothing(saved)
-            tu,tp=_continuation_tangent!(f,w,work,stats,u0,p0,parameter,weights,qs;analytic,fluxbase=baseparam,direction)
+            tu,tp=_continuation_tangent!(f,w,work,stats,u0,p0,parameter,weights,qs;analytic,fluxbase=baseparam,direction,jacobian_age,initial_factor,jac)
             arc=0.
         else
             tu,tp,arc=saved.tangent_state,saved.tangent_parameter,saved.arclength
+            if !isnothing(saved.linearization)
+                ref, rp, age = saved.linearization
+                if age < jacobian_age
+                    _continuation_set_parameter!(f, parameter, rp, baseparam)
+                    counterflow_residual!(work.r, f, ref, w)
+                    bw = 2size(ref,1)-1
+                    _continuation_build!(jac, f, w, stats, ref, rp, work.r, bw, analytic, jacobian_age)
+                    jac.age = age
+                    _continuation_set_parameter!(f, parameter, p0, baseparam)
+                end
+            end
+            # Normalize old v1 tangents and explicit scale overrides in the current metric.
+            nt = _continuation_norm(tu, tp, weights, qs)
+            isfinite(nt) && nt > 0 || throw(ArgumentError("degenerate checkpoint tangent"))
+            if !isapprox(nt, 1.; rtol=8eps())
+                tu ./= nt
+                tp /= nt
+            end
         end
         lastsign = sign(tp)
         since_turn = 0
-        push!(pts,_continuation_point(f,p0,u0,rn0,arc,false,tu,tp,step,mind,maxd,qs,ss,fb))
+        push!(pts,_continuation_point(f,p0,u0,rn0,arc,false,tu,tp,step,mind,maxd,qs,ss,fb,jac))
         reason = _continuation_stop(pts[end], min_temperature, parameter_bounds)
         while reason === :steps && stats.accepted_steps < steps
-            corrected = _continuation_correct!(f,w,work,stats,u0,p0,tu,tp,parameter,weights,qs,step;
-                tolerance,maxiters=max_corrector_iters,analytic,fluxbase=baseparam,jacobian_age)
+            builds_before = stats.jacobian_evals
+            corrected = _continuation_correct!(f,w,work,stats,jac,u0,p0,tu,tp,parameter,weights,qs,step;
+                tolerance,maxiters=max_corrector_iters,analytic,fluxbase=baseparam,jacobian_age,residual_norm)
             if isnothing(corrected)
+                jac.valid = false
+                jac.age = 0
                 stats.rejected_steps += 1
                 if step == mind
                     stats.termination_reason = :min_ds
@@ -720,6 +842,8 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
                 continue
             end
             u1,p1,rn,nit=corrected
+            # A predictor accepted without an update has still advanced the chord by one step.
+            nit == 1 && jac.valid && stats.jacobian_evals == builds_before && (jac.age += 1)
             dp = p1-p0
             turn = !iszero(dp) && !iszero(lastsign) && sign(dp) != lastsign
             iszero(dp) || (lastsign = sign(dp))
@@ -727,8 +851,9 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
             @. du = u1-u0
             orient = dot(du, work.cu) + dp*tp/qs^2
             orient < 0 && (du .*= -1; dp *= -1)
-            @. work.r = du/weights
-            nt = sqrt(sum(abs2, work.r) + (dp/qs)^2)
+            _continuation_weights!(weights, u1, ss)
+            isnothing(parameter_scale) && (qs = max(abs(p1), 1.))
+            nt = _continuation_norm(du, dp, weights, qs)
             isfinite(nt) && nt > 0 || error("degenerate pseudo-arclength secant")
             tu .= du ./ nt
             tp = dp/nt
@@ -736,7 +861,7 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
             step = clamp(step*clamp(sqrt(target_corrector_iters/nit), 0.7, 1.25), mind, maxd)
             _continuation_set_parameter!(f,parameter,p1,baseparam)
             f.state .= u1
-            push!(pts,_continuation_point(f,p1,u1,rn,arc,turn,tu,tp,step,mind,maxd,qs,ss,fb))
+            push!(pts,_continuation_point(f,p1,u1,rn,arc,turn,tu,tp,step,mind,maxd,qs,ss,fb,jac))
             stats.accepted_steps += 1
             stats.turning_points += turn
             since_turn = turn ? 0 : since_turn+1

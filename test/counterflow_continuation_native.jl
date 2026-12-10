@@ -39,6 +39,23 @@ using Test, Arrhenius, NPZ
                 resumed=pseudo_arclength!(f2;restart=checkpoint,steps=1,tolerance=1e-7,age_options...)
                 @test resumed[1].state==curve[2].state
                 @test resumed[1].arclength==curve[2].arclength
+                @test resumed[1].tangent_state == curve[2].tangent_state
+                @test resumed[1].tangent_parameter == curve[2].tangent_parameter
+                @test resumed[1].parameter_scale == curve[2].parameter_scale
+                if jacobian_age == 5
+                    old = NPZ.npzread(checkpoint)
+                    for key in ("chord_state", "chord_parameter", "chord_age")
+                        delete!(old, key)
+                    end
+                    # Old v1 files used an unaveraged state norm.
+                    old["tangent_state"] ./= 3
+                    old["tangent_parameter"] ./= 3
+                    legacy = joinpath(dir,"old-v1.npz")
+                    NPZ.npzwrite(legacy,old)
+                    oldcurve = pseudo_arclength!(deepcopy(f2);restart=legacy,steps=1,tolerance=1e-7)
+                    @test oldcurve[1].tangent_state ≈ curve[2].tangent_state
+                    @test oldcurve[1].tangent_parameter ≈ curve[2].tangent_parameter
+                end
                 @test resumed[2].parameter≈curve[3].parameter rtol=1e-12
                 @test resumed[2].state≈curve[3].state rtol=1e-9 atol=1e-10
                 println("CONTINUATION_CHECKPOINT ", (;jacobian_age,stats,resumed_stats=continuation_stats(f2),
@@ -267,7 +284,8 @@ end
                     hot_seed.oxidizer_mass_flux=only(ref["oxidizer_mdot"])
                     solve!(hot_seed;refine_grid=false,max_time_steps=200,max_points=length(z))
                     options=(;parameter=:inlet_flux_scale,steps=160,ds=.025,min_ds=5e-5,max_ds=.025,
-                        target_corrector_iters=36,max_corrector_iters=36,parameter_scale=1.,state_scale=1000.,
+                        target_corrector_iters=36,max_corrector_iters=36,parameter_scale=1.,
+                        state_scale=1000/sqrt(length(hot_seed.state)),
                         tolerance=1e-8,stop_after_turning_points=1,steps_after_turning_point=2)
                     chord=deepcopy(hot_seed)
                     age5=pseudo_arclength!(chord;options...,jacobian_age=5)
@@ -366,5 +384,76 @@ using LinearAlgebra
         @test stats.deflated_solves == (sigma <= 1e-10)
         @test norm(M * [buffers.rhs; auto_dp] - [f; g], Inf) < (sigma <= 1e-10 ? 1e-12 : 1e-8)
         println("CHAN_DBE ", (; sigma, shifted, residual, naive_residual, solves=work.solves[]))
+    end
+end
+
+@testset "Fixed-grid continuation policies" begin
+    gas = CreateSolution(joinpath(dirname(pathof(Arrhenius)), "..", "mechanism", "h2o2.yaml"))
+    function seed(N, pressure)
+        grid = collect(range(0, .018; length=N))
+        f = CounterflowDiffusionFlame(gas; fuel="H2:1", oxidizer="O2:1", mdot_fuel=.5,
+            mdot_oxidizer=3., T_oxidizer=500., P=pressure, width=.018, grid)
+        solve!(f; refine_grid=false, max_time_steps=100)
+        return f
+    end
+
+    @testset "Cross-step reuse and RMS hyperplane" begin
+        increments = Float64[]
+        ds = .001
+        for N in (12, 24)
+            f = seed(N, one_atm)
+            points = pseudo_arclength!(f; parameter=:inlet_flux_scale, steps=12, ds, max_ds=ds)
+            stats = continuation_stats(f)
+            @test stats.jacobian_evals < stats.accepted_steps
+            push!(increments, points[2].parameter - points[1].parameter)
+            for (i, pt) in pairs(points)
+                w = [max(.05*maximum(abs, row), 1e-7) for row in eachrow(pt.state)]
+                cu = similar(pt.state)
+                Arrhenius._continuation_covector!(cu, pt.tangent_state, w)
+                cp = pt.tangent_parameter / pt.parameter_scale^2
+                @test pt.parameter_scale == max(abs(pt.parameter), 1.)
+                @test dot(cu, pt.tangent_state) + cp*pt.tangent_parameter ≈ 1.0
+                @test cu ≈ pt.tangent_state ./ w.^2 ./ length(cu)
+                i == length(points) && continue
+                dest = points[i+1]
+                h = dest.arclength - pt.arclength
+                pred = pt.state + h*pt.tangent_state
+                ppred = pt.parameter + h*pt.tangent_parameter
+                g(u,p) = Arrhenius._continuation_constraint(u,p,pred,ppred,cu,cp)
+                @test g(pt.state,pt.parameter) ≈ -h atol=1e-13
+                @test abs(g(dest.state,dest.parameter)) <= 1e-8
+            end
+        end
+        # Different discretizations of the same flame, with identical ds and default weights.
+        @test increments[1] ≈ increments[2] rtol=.05
+    end
+
+    @testset "Scaled startup at ten atmospheres" begin
+        f = seed(12, 10one_atm)
+        # Displace the temperature by a few tens of nanokelvin. The raw energy
+        # and chemistry equations amplify this small backward error.
+        j = argmax(@view(f.state[1,:]))
+        f.state[1,j] *= 1 + 1e-11
+        opts = (; parameter=:inlet_flux_scale, steps=3, ds=.001)
+        @test_throws ArgumentError pseudo_arclength!(deepcopy(f); opts..., residual_norm=:inf)
+        @test_throws ArgumentError pseudo_arclength!(deepcopy(f); opts..., tolerance=1e-20)
+        @test_throws ArgumentError pseudo_arclength!(deepcopy(f); opts..., residual_norm=:unknown)
+        for mode in (:auto, :scaled)
+            arc = pseudo_arclength!(deepcopy(f); opts..., residual_norm=mode)
+            @test length(arc) == 4
+            @test arc[1].residual_inf > 1e-8
+            @test arc[end].parameter > arc[1].parameter
+        end
+    end
+
+    @testset "Shifted tangent factors stay local" begin
+        # The first pivot is exactly singular. The same cache path seeds the tangent.
+        band = zeros(4,3)
+        band[3,:] .= [0., 1., 2.]
+        w = (band=band, jacobian=similar(band))
+        jac = Arrhenius._ContinuationJacobian(nothing, LinearAlgebra.BlasInt[], false, false, 0, false)
+        _, shifted = Arrhenius._continuation_factor_cache!(jac, w, 1, ones(1,3), 1., 5)
+        @test shifted && jac.shifted
+        @test !jac.valid && isnothing(jac.reference)
     end
 end
