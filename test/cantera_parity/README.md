@@ -60,6 +60,20 @@ The 180 K case covers both solver modes, CSV initial guesses, and native snapsho
 julia --project=. test/cantera_parity/freeflame_low_temperature.jl
 ```
 
+## Nakamura ammonia–hydrogen free flame
+
+`freeflame_nakamura.jl` starts a fresh free flame using the bundled [Nakamura 2017 mechanism](../data/nakamura_2017.yaml) and its transport sidecar. The inlet is 300 K and 1 atm at equivalence ratio 1.2 with a 70:30 molar ratio of ammonia to hydrogen. The initial domain is 0.03 m wide. The solve uses mixture-averaged transport and the native finite-difference discretization.
+
+The test applies the continuity check from Cantera's hydrogen flame to this ammonia–hydrogen case. At each grid point it compares density times velocity with the inlet mass flux, using a relative tolerance of `1e-4` and an absolute tolerance of `1e-12` kg/(m²·s). [Cantera's `TestFreeFlame.run_mix`](https://github.com/Cantera/cantera/blob/726522be4e2a13454d8415b7ef799d621f665cf3/test/python/test_onedim.py#L385-L394)
+
+The flame-speed check uses the project's 1% tolerance against the refined Cantera 4.0.0a2 L8 reference of 0.2105837610894335 m/s (1065 points). For comparison, Cantera's production run with the test's refinement settings gave 0.2120707789227795 m/s (287 points). [Speed acceptance criterion](https://github.com/Subspace-Lab/Arrhenius.jl/blob/195c5c78fae1eba768db37c9842fcb51fa2d891c/validation/flame_benchmarks.py#L46-L50) · [Cantera reference runs](https://github.com/Subspace-Lab/forgekinetic/blob/89ffb792f4c21ad9fba0b06bd5d00050f0443b22/experiments/stagni_free_regression/mechanism/reference.md#L21-L31)
+
+In a separate check of the finite-difference solution, the outlet oxygen element mass fraction differed from the prescribed inlet value by `4.24e-4`, exceeding the project's `1e-6` endpoint tolerance. The automated regression covers flame speed and mass-flux continuity. [Element balance calculation](https://github.com/Subspace-Lab/Arrhenius.jl/blob/195c5c78fae1eba768db37c9842fcb51fa2d891c/validation/flame_benchmarks.py#L167-L180)
+
+```sh
+julia --project=. test/cantera_parity/freeflame_nakamura.jl
+```
+
 ## Burner flame blowoff
 
 `burner_blowoff.jl` ports [`TestBurnerFlame.test_blowoff`](https://github.com/Cantera/cantera/blob/726522be4e2a13454d8415b7ef799d621f665cf3/test/python/test_onedim.py#L2001) from Cantera 4.0.0a2. It reuses the frozen [10-species mechanism and transport data](../data/cantera_flux_gradient_mass/) and records the Cantera inlet and outlet values. `Pkg.test()` checks the original within-flame endpoint criteria for temperature, velocity, and each species mass fraction for both the recorded reference and the native solution. The test needs no Cantera runtime.
