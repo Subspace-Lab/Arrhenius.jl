@@ -10,10 +10,12 @@ BurnerFlame also supports measured temperature profiles through set_temperature_
 
 ## Counterflow and impinging flames
 
-- CounterflowDiffusionFlame models an axisymmetric fuel/oxidizer diffusion flame. Optional radiation models optically thin CO₂/H₂O loss; two-point control supports continuation on a selected branch. [Pseudo-arclength continuation](counterflow_continuation.md) adds a fixed-grid bordered corrector and turning-point tracking.
+- CounterflowDiffusionFlame models an axisymmetric fuel/oxidizer diffusion flame. Optional radiation models optically thin CO₂/H₂O loss; two-point control supports continuation on a selected branch. [Pseudo-arclength continuation](counterflow_continuation.md) adds a fixed-grid or adaptive bordered corrector and turning-point tracking.
 - CounterflowPremixedFlame models opposed premixed streams.
 - CounterflowTwinPremixedFlame models a symmetric twin flame from two premixed streams.
 - ImpingingJet models an axisymmetric premixed jet directed at an inert wall.
+
+All four counterflow and impinging flame types support `set_transport!` for mixture-averaged or multicomponent diffusion, optional Soret thermal diffusion, and mole- or mass-fraction flux gradients. `CatalyticImpingingJet` currently accepts only mixture-averaged, non-Soret, mole-basis transport through `set_transport!`.
 
 See the [examples index](examples.md#flames) for runnable entry points and required input data.
 

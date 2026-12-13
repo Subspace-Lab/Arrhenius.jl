@@ -73,6 +73,16 @@ function set_catalytic_inlet!(f::CatalyticImpingingJet,composition;
     return f
 end
 
+function set_transport!(f::CatalyticImpingingJet,model;
+        data=f.multicomponent_data,soret=false,
+        flux_gradient_basis=f.flux_gradient_basis)
+    model_sym,basis_sym=_validate_counterflow_transport(f.gas,model,data,soret,flux_gradient_basis)
+    model_sym==:mixture_averaged && !soret && basis_sym==:mole ||
+        throw(ArgumentError("catalytic jet currently requires mixture-averaged mole-gradient transport without Soret"))
+    set_transport!(f.flow,model_sym;data,soret,flux_gradient_basis=basis_sym)
+    return f
+end
+
 """
 Initialize stationary coverages at the inlet composition and wall temperature.
 `integrator` is a caller-owned stiff native Julia surface ODE integrator, as in
