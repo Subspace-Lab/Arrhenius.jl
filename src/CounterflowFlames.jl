@@ -62,7 +62,8 @@ Construct a native axisymmetric counterflow diffusion flame. Both inlet mass
 fluxes are positive magnitudes [kg/(m² s)], directed into the domain. The axial
 velocity is positive at the fuel inlet and negative at the oxidizer inlet.
 Initialization uses a native stoichiometric HP equilibrium and an error-function
-mixing layer. Supports mixture-averaged neutral ideal gas, with optional gray
+mixing layer. Supports mixture-averaged and multicomponent neutral ideal-gas
+transport (with optional Soret diffusion via `set_transport!`), and optional gray
 optically thin H2O/CO2 radiation (`radiation=true`).
 """
 function CounterflowDiffusionFlame(gas::Solution; fuel,oxidizer,mdot_fuel,mdot_oxidizer,
@@ -145,6 +146,51 @@ function set_radiation!(f::CounterflowDiffusionFlame,enabled::Bool=true;
         throw(ArgumentError("two boundary emissivities in [0,1] required"))
     f.radiation_enabled=enabled
     f.boundary_emissivities=(Float64(boundary_emissivities[1]),Float64(boundary_emissivities[2]))
+    f.converged=false
+    return f
+end
+
+function _validate_counterflow_transport(gas::Solution,model,data,soret,flux_gradient_basis)
+    model_sym=Symbol(replace(String(model),"-"=>"_"))
+    model_sym in (:mixture_averaged,:multicomponent) ||
+        throw(ArgumentError("unknown flame transport model"))
+    basis_sym=Symbol(flux_gradient_basis)
+    basis_sym in (:mole,:mass) ||
+        throw(ArgumentError("flux gradient basis must be :mole or :mass"))
+    soret isa Bool || throw(ArgumentError("soret must be true or false"))
+    data===nothing || data isa MultiTransportData ||
+        throw(ArgumentError("transport data must be MultiTransportData or nothing"))
+    if model_sym==:multicomponent || soret
+        data isa MultiTransportData ||
+            throw(ArgumentError("multicomponent transport requires MultiTransportData"))
+        data.species_names==gas.species_names && data.molecular_weights≈gas.MW ||
+            throw(ArgumentError("multicomponent data must match the flame mechanism"))
+    end
+    return model_sym,basis_sym
+end
+
+"""
+    set_transport!(flame::CounterflowDiffusionFlame, model;
+                   data=flame.multicomponent_data, soret=false,
+                   flux_gradient_basis=flame.flux_gradient_basis)
+
+Select `:mixture_averaged` or `:multicomponent` transport, optional Soret
+thermal diffusion (`soret=true`), and `:mole` or `:mass` diffusion-flux
+gradients on a counterflow diffusion flame (and, via forwarding, on
+`CounterflowPremixedFlame`, `CounterflowTwinPremixedFlame`, and `ImpingingJet`;
+`CatalyticImpingingJet` currently accepts only mixture-averaged, non-Soret,
+mole-basis transport). Multicomponent transport or Soret diffusion requires
+matching `MultiTransportData`. Invalid arguments leave `flame` unchanged. On
+success, invalidates cached Jacobians and retains the current solution for
+continuation.
+"""
+function set_transport!(f::CounterflowDiffusionFlame,model;
+        data=f.multicomponent_data,soret=false,
+        flux_gradient_basis=f.flux_gradient_basis)
+    model_sym,basis_sym=_validate_counterflow_transport(f.gas,model,data,soret,flux_gradient_basis)
+    f.transport_model,f.soret_enabled,f.multicomponent_data=model_sym,soret,data
+    f.flux_gradient_basis=basis_sym
+    _invalidate_counterflow_jacobian!(f)
     f.converged=false
     return f
 end
@@ -1224,6 +1270,21 @@ function solve!(f::CounterflowDiffusionFlame;kwargs...)
     end
 end
 
+const _COUNTERFLOW_SOLVE_GENERATION=WeakKeyDict{CounterflowDiffusionFlame,Int}()
+const _COUNTERFLOW_SOLVE_GENERATION_LOCK=ReentrantLock()
+function _counterflow_solve_generation(f::CounterflowDiffusionFlame)
+    lock(_COUNTERFLOW_SOLVE_GENERATION_LOCK) do
+        return get(_COUNTERFLOW_SOLVE_GENERATION,f,0)
+    end
+end
+function _bump_counterflow_solve_generation!(f::CounterflowDiffusionFlame)
+    lock(_COUNTERFLOW_SOLVE_GENERATION_LOCK) do
+        g=get(_COUNTERFLOW_SOLVE_GENERATION,f,0)+1
+        _COUNTERFLOW_SOLVE_GENERATION[f]=g
+        return g
+    end
+end
+
 function _solve_counterflow_diffusion!(f::CounterflowDiffusionFlame;refine_grid=true,ratio=4.,slope=.2,curve=.3,prune=0.,
         max_points=1200,max_time_steps=800,loglevel=0,
         initial_time_step=_COUNTERFLOW_INITIAL_TIME_STEP,auto=true,
@@ -1237,6 +1298,7 @@ function _solve_counterflow_diffusion!(f::CounterflowDiffusionFlame;refine_grid=
     _check_timestep_controls(time_step_growth_factor,time_step_growth_strategy,time_step_regrid,jacobian_mode)
     newton_options = _newton_policy(newton_options,cantera_compatible)
     reset!(_counterflow_stats(f))  # per-flame counters report this solve only
+    _bump_counterflow_solve_generation!(f)
     _counterflow_stats(f).last_solve_options=(;jacobian_mode,newton_options,
         staged_ladder=false,auto,refine_grid,ratio,slope,curve,prune,max_points,
         max_time_steps,loglevel,initial_time_step,time_step_growth_factor,

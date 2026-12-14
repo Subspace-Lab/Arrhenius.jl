@@ -175,6 +175,13 @@ mass_fractions(f::AbstractPremixedCounterflow)=mass_fractions(f.flow)
 velocity(f::AbstractPremixedCounterflow)=velocity(f.flow)
 spread_rate(f::AbstractPremixedCounterflow)=spread_rate(f.flow)
 pressure_curvature(f::AbstractPremixedCounterflow)=pressure_curvature(f.flow)
+
+function set_transport!(f::AbstractPremixedCounterflow,model;
+        data=f.multicomponent_data,soret=false,
+        flux_gradient_basis=f.flux_gradient_basis)
+    set_transport!(f.flow,model;data,soret,flux_gradient_basis)
+    return f
+end
 function density(f::AbstractPremixedCounterflow)
     return [_flame_density(f,1000*f.state[1,j],@view(f.state[2:f.gas.n_species+1,j])).density
         for j in eachindex(f.grid)]

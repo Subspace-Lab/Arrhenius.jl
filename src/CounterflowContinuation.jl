@@ -179,6 +179,73 @@ _two_point_branch_reversal(enabled::Bool, scheduled::Bool, strain::Float64,
     amax::Float64, Tmax_old::Float64, new_Tmax::Float64) =
     enabled && !scheduled && strain <= .98amax && new_Tmax > Tmax_old
 
+Base.@kwdef mutable struct _TwoPointStats
+    accepted_steps::Int = 0
+    rejected_steps::Int = 0
+    branch_reversals::Int = 0
+    solver_failures::Int = 0
+    grid_changes::Int = 0
+    newton_calls::Int = 0
+    newton_iterations::Int = 0
+    jacobians::Int = 0
+    fd_jacobians::Int = 0
+    chem_jac_failures::Int = 0
+    residual_evals::Int = 0
+    time_steps::Int = 0
+    time_step_failures::Int = 0
+    steady_failures::Int = 0
+    termination_reason::Symbol = :not_run
+end
+
+const _TWO_POINT_STATS = WeakKeyDict{CounterflowDiffusionFlame,_TwoPointStats}()
+const _TWO_POINT_STATS_LOCK = ReentrantLock()
+
+function _accumulate_two_point_solver_stats!(dst::_TwoPointStats, s::CounterflowStats)
+    dst.newton_calls += s.newton_calls
+    dst.newton_iterations += s.newton_iterations
+    dst.jacobians += s.jacobians
+    dst.fd_jacobians += s.fd_jacobians
+    dst.chem_jac_failures += s.chem_jac_failures
+    dst.residual_evals += s.residual_evals
+    dst.time_steps += s.time_steps
+    dst.time_step_failures += s.time_step_failures
+    dst.steady_failures += s.steady_failures
+    return dst
+end
+
+"""
+    two_point_stats(flame::CounterflowDiffusionFlame)
+
+Work performed by the most recent `two_point_control!` trace on `flame`.
+
+Returns a named tuple with `steps` (`accepted_steps + rejected_steps`),
+`accepted_steps`, `rejected_steps`, `branch_reversals`, `solver_failures`,
+`grid_changes`, cumulative per-solve counters (`newton_calls`,
+`newton_iterations`, `jacobians`, `fd_jacobians`, `chem_jac_failures`,
+`residual_evals`, `time_steps`, `time_step_failures`, `steady_failures`),
+and `termination_reason`.
+
+`steps` counts attempted solves; control-temperature floor exits and errors
+raised before `solve!` do not increment `steps` or `rejected_steps`.
+`grid_changes` counts accepted steps whose mesh changed from the previous
+accepted grid. Possible `termination_reason` values are `:not_run`,
+`:max_steps`, `:schedule_complete`, `:control_temperature_floor`,
+`:strain_rate_tol`, `:max_consecutive_errors`, `:interrupt`, and `:error`.
+Invalid continuation arguments validated before stepping leave any previous
+trace stats unchanged, and a `deepcopy` of `flame` reports `:not_run`.
+"""
+function two_point_stats(f::CounterflowDiffusionFlame)
+    s = lock(_TWO_POINT_STATS_LOCK) do
+        get(_TWO_POINT_STATS, f, _TwoPointStats())
+    end
+    return (; steps=s.accepted_steps + s.rejected_steps,
+            s.accepted_steps, s.rejected_steps, s.branch_reversals,
+            s.solver_failures, s.grid_changes, s.newton_calls,
+            s.newton_iterations, s.jacobians, s.fd_jacobians,
+            s.chem_jac_failures, s.residual_evals, s.time_steps,
+            s.time_step_failures, s.steady_failures, s.termination_reason)
+end
+
 """Trace a counterflow diffusion flame with Cantera's two-point temperature schedule.
 
 At every step, choose control locations from the first/last crossing of the
@@ -190,9 +257,12 @@ diffusion_flame_continuation example. A failed step restores the last accepted
 flame. Adaptive runs also restore it when peak temperature rises after strain
 has fallen to at most 98% of its running maximum. Set
 `reject_branch_reversal=false` to follow the Cantera tutorial through such
-a rise in either solver mode. Rejected solves count toward `max_steps` and
-remain visible in `solver_stats(f)`. The running maximum starts at the seed
-strain, including on unstable-branch restarts. A grid-size limit or an exception from `interrupt` then propagates.
+a rise in either solver mode. Rejected solves count toward `max_steps` and are
+recorded alongside cumulative solver work and the exit reason in
+`two_point_stats(flame)` (while `solver_stats(flame)` holds the last individual
+`solve!` call). The running maximum starts at the seed strain, including on
+unstable-branch restarts. A grid-size limit or an exception from `interrupt`
+then propagates.
 """
 function two_point_control!(f::CounterflowDiffusionFlame; max_steps=1000,
         initial_temperature_decrement=20., max_temperature_decrement=100.,
@@ -219,6 +289,9 @@ function two_point_control!(f::CounterflowDiffusionFlame; max_steps=1000,
     end
     refinement=refine_grid ? (;ratio,slope,curve,prune,max_points) : (;)
     points=TwoPointControlPoint[]
+    tp_stats=_TwoPointStats()
+    reason=:error
+    broke=false
     # A caller may throw even an ordinary solver exception to request a stop.
     in_interrupt=Ref(false)
     function checked_interrupt(count)
@@ -231,76 +304,129 @@ function two_point_control!(f::CounterflowDiffusionFlame; max_steps=1000,
     step=min(Float64(initial_temperature_decrement),Float64(max_temperature_decrement))
     Tmax_old=maximum(temperature(f)); amax=_two_point_max_strain_rate(f,f.state)
     strain=amax; errors=0
-    for i in 1:max_steps
-        !isnothing(schedule) && i>length(schedule) && break
-        !isnothing(schedule) && (step=schedule[i])
-        spacing=strain>.98amax ? initial_control_spacing : unstable_control_spacing
-        target=minimum(temperature(f))+spacing*(maximum(temperature(f))-minimum(temperature(f)))
-        saved_state=copy(f.state); saved_control=f.control_points
-        saved_grid=copy(f.grid); saved_anchor=f.anchor
-        saved_mf=f.fuel_mass_flux; saved_mo=f.oxidizer_mass_flux; saved_converged=f.converged
-        function restore_step!()
-            _invalidate_counterflow_jacobian!(f)
-            f.grid=saved_grid; f.anchor=saved_anchor
-            f.state=saved_state; f.control_points=saved_control
-            f.fuel_mass_flux=saved_mf; f.oxidizer_mass_flux=saved_mo; f.converged=saved_converged
-        end
-        try
-            set_two_point_control!(f;temperature=target,decrement=step)
-            ctrl=f.control_points
-            if ctrl[2]<f.fuel_temperature+100 || ctrl[4]<f.oxidizer_temperature+100
-                restore_step!()
+    try
+        for i in 1:max_steps
+            if !isnothing(schedule) && i>length(schedule)
+                reason=:schedule_complete
+                broke=true
                 break
             end
-            t0=time_ns()
-            solve!(f;refine_grid,refinement...,auto=false,max_time_steps,initial_time_step,loglevel,
-                interrupt=solver_interrupt,newton_options,cantera_compatible)
-            elapsed=(time_ns()-t0)/1e9
-            left_index=findfirst(==(ctrl[1]),f.grid)
-            right_index=findfirst(==(ctrl[3]),f.grid)
-            (!isnothing(left_index) && !isnothing(right_index)) ||
-                error("two-point control coordinates must remain on the grid")
-            new_Tmax=maximum(temperature(f)); new_strain=_two_point_max_strain_rate(f,f.state)
-            if _two_point_branch_reversal(reject_branch_reversal,!isnothing(schedule),
-                    strain,amax,Tmax_old,new_Tmax)
+            !isnothing(schedule) && (step=schedule[i])
+            spacing=strain>.98amax ? initial_control_spacing : unstable_control_spacing
+            target=minimum(temperature(f))+spacing*(maximum(temperature(f))-minimum(temperature(f)))
+            saved_state=copy(f.state); saved_control=f.control_points
+            saved_grid=copy(f.grid); saved_anchor=f.anchor
+            saved_mf=f.fuel_mass_flux; saved_mo=f.oxidizer_mass_flux; saved_converged=f.converged
+            function restore_step!()
+                _invalidate_counterflow_jacobian!(f)
+                f.grid=saved_grid; f.anchor=saved_anchor
+                f.state=saved_state; f.control_points=saved_control
+                f.fuel_mass_flux=saved_mf; f.oxidizer_mass_flux=saved_mo; f.converged=saved_converged
+            end
+            solve_ran=false
+            stats_accumulated=false
+            gen_before=_counterflow_solve_generation(f)
+            try
+                set_two_point_control!(f;temperature=target,decrement=step)
+                ctrl=f.control_points
+                if ctrl[2]<f.fuel_temperature+100 || ctrl[4]<f.oxidizer_temperature+100
+                    restore_step!()
+                    reason=:control_temperature_floor
+                    broke=true
+                    break
+                end
+                t0=time_ns()
+                gen_before=_counterflow_solve_generation(f)
+                solve!(f;refine_grid,refinement...,auto=false,max_time_steps,initial_time_step,loglevel,
+                    interrupt=solver_interrupt,newton_options,cantera_compatible)
+                solve_ran=true
+                _accumulate_two_point_solver_stats!(tp_stats,solver_stats(f))
+                stats_accumulated=true
+                elapsed=(time_ns()-t0)/1e9
+                left_index=findfirst(==(ctrl[1]),f.grid)
+                right_index=findfirst(==(ctrl[3]),f.grid)
+                (!isnothing(left_index) && !isnothing(right_index)) ||
+                    error("two-point control coordinates must remain on the grid")
+                new_Tmax=maximum(temperature(f)); new_strain=_two_point_max_strain_rate(f,f.state)
+                if _two_point_branch_reversal(reject_branch_reversal,!isnothing(schedule),
+                        strain,amax,Tmax_old,new_Tmax)
+                    restore_step!()
+                    tp_stats.rejected_steps+=1
+                    tp_stats.branch_reversals+=1
+                    attempted=step
+                    action,step,errors=_two_point_failure_action(strain,amax,strain_rate_tol,
+                        false,step,errors,max_consecutive_errors)
+                    loglevel>0 && println("two-point step $i rejected branch reversal: Tmax=$Tmax_old -> $new_Tmax K, attempted dT=$attempted K, $action dT=$step K")
+                    action===:retry && continue
+                    reason=action===:stop ? :strain_rate_tol : :max_consecutive_errors
+                    broke=true
+                    break
+                end
+                Tmax=new_Tmax; strain=new_strain
+                push!(points,TwoPointControlPoint(target,step,Tmax,strain,
+                    f.fuel_mass_flux,f.oxidizer_mass_flux,copy(f.state),elapsed,
+                    left_index,right_index,ctrl,copy(f.grid)))
+                tp_stats.accepted_steps+=1
+                f.grid!=saved_grid && (tp_stats.grid_changes+=1)
+                errors=0
+                delta=abs(Tmax-Tmax_old)
+                if isnothing(schedule)
+                    step=_two_point_next_decrement(step,delta,target_delta_Tmax,max_temperature_decrement)
+                end
+                amax=max(strain,amax); Tmax_old=Tmax
+                loglevel>0 && println("two-point step $i: Tmax=$Tmax K strain=$strain 1/s dT=$step K")
+            catch err
+                failed_grid_size=length(f.grid)
+                solve_ran=solve_ran || (_counterflow_solve_generation(f)!=gen_before)
+                if solve_ran && !stats_accumulated
+                    _accumulate_two_point_solver_stats!(tp_stats,solver_stats(f))
+                    stats_accumulated=true
+                end
                 restore_step!()
-                attempted=step
+                if in_interrupt[]
+                    solve_ran && (tp_stats.rejected_steps+=1)
+                    reason=:interrupt
+                    rethrow()
+                end
+                # Only the solver's convergence failures warrant a smaller decrement.
+                # Refinement overflow and invalid input must reach the caller.
+                recoverable=_flame_recoverable_factorization_error(err) ||
+                    (err isa ErrorException && err.msg in ("native counterflow continuation solver did not converge",
+                        "native counterflow solver failed on $failed_grid_size points","counterflow refinement did not finish"))
+                if !recoverable
+                    solve_ran && (tp_stats.rejected_steps+=1)
+                    reason=:error
+                    rethrow()
+                end
+                tp_stats.rejected_steps+=1
+                tp_stats.solver_failures+=1
                 action,step,errors=_two_point_failure_action(strain,amax,strain_rate_tol,
-                    false,step,errors,max_consecutive_errors)
-                loglevel>0 && println("two-point step $i rejected branch reversal: Tmax=$Tmax_old -> $new_Tmax K, attempted dT=$attempted K, $action dT=$step K")
-                action===:retry && continue
-                break
+                    !isnothing(schedule),step,errors,max_consecutive_errors)
+                if action===:stop
+                    reason=:strain_rate_tol
+                    broke=true
+                    break
+                end
+                if action===:rethrow
+                    loglevel>0 && println("two-point scheduled step $i failed at target=$target K dT=$step K: ",sprint(showerror,err))
+                    reason=:error
+                    rethrow()
+                end
+                loglevel>0 && println("two-point step $i failed: ",sprint(showerror,err),"; retry dT=$step K")
+                if action===:exhausted
+                    reason=:max_consecutive_errors
+                    broke=true
+                    break
+                end
             end
-            Tmax=new_Tmax; strain=new_strain
-            push!(points,TwoPointControlPoint(target,step,Tmax,strain,
-                f.fuel_mass_flux,f.oxidizer_mass_flux,copy(f.state),elapsed,
-                left_index,right_index,ctrl,copy(f.grid)))
-            errors=0
-            delta=abs(Tmax-Tmax_old)
-            if isnothing(schedule)
-                step=_two_point_next_decrement(step,delta,target_delta_Tmax,max_temperature_decrement)
-            end
-            amax=max(strain,amax); Tmax_old=Tmax
-            loglevel>0 && println("two-point step $i: Tmax=$Tmax K strain=$strain 1/s dT=$step K")
-        catch err
-            failed_grid_size=length(f.grid)
-            restore_step!()
-            in_interrupt[] && rethrow()
-            # Only the solver's convergence failures warrant a smaller decrement.
-            # Refinement overflow and invalid input must reach the caller.
-            recoverable=_flame_recoverable_factorization_error(err) ||
-                (err isa ErrorException && err.msg in ("native counterflow continuation solver did not converge",
-                    "native counterflow solver failed on $failed_grid_size points","counterflow refinement did not finish"))
-            recoverable || rethrow()
-            action,step,errors=_two_point_failure_action(strain,amax,strain_rate_tol,
-                !isnothing(schedule),step,errors,max_consecutive_errors)
-            action===:stop && break
-            if action===:rethrow
-                loglevel>0 && println("two-point scheduled step $i failed at target=$target K dT=$step K: ",sprint(showerror,err))
-                rethrow()
-            end
-            loglevel>0 && println("two-point step $i failed: ",sprint(showerror,err),"; retry dT=$step K")
-            action===:exhausted && break
+        end
+        if !broke
+            reason=!isnothing(schedule) && length(schedule)==max_steps ? :schedule_complete : :max_steps
+        end
+    finally
+        tp_stats.termination_reason=reason
+        lock(_TWO_POINT_STATS_LOCK) do
+            _TWO_POINT_STATS[f]=tp_stats
         end
     end
     return points
@@ -1053,4 +1179,4 @@ function scale_counterflow_flame!(f::CounterflowDiffusionFlame; strain_factor=1.
 end
 
 export scale_counterflow_flame!
-export continuation_stats, CounterflowContinuationPoint, TwoPointControlPoint, pseudo_arclength!, two_point_control!, save_continuation_checkpoint, restore_continuation_checkpoint!
+export continuation_stats, two_point_stats, CounterflowContinuationPoint, TwoPointControlPoint, pseudo_arclength!, two_point_control!, save_continuation_checkpoint, restore_continuation_checkpoint!
