@@ -564,11 +564,13 @@ function _flame_properties!(w,f,u; update_transport=true,nodes=eachindex(f.grid)
         dz = f.grid[j+1]-f.grid[j]
         if f.transport_model == :multicomponent
             for k in 1:n
-                flux = 0.0
-                for l in 1:n
-                    flux += w.multi_prefactor[k,l,j]*(w.X[l,j+1]-w.X[l,j])/dz
+                w.flux[k,j] = 0.0
+            end
+            for l in 1:n
+                dX = w.X[l,j+1]-w.X[l,j]
+                for k in 1:n
+                    w.flux[k,j] += w.multi_prefactor[k,l,j]*dX/dz
                 end
-                w.flux[k,j] = flux
             end
         else
             fluxsum = 0.0

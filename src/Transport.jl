@@ -128,27 +128,62 @@ function mixture_transport!(w::TransportWorkspace, gas::Solution, P, T, X; basis
     return _mixture_transport!(w, gas, P, T, X, basis)
 end
 
-# Unchecked kernel for hot-loop callers that guarantee the public contract.
-function _mixture_transport!(w::TransportWorkspace, gas::Solution, P, T, X, basis::Symbol,
-        ::Val{viscosity_needed}=Val(true)) where {viscosity_needed}
-    n = gas.n_species
-    if viscosity_needed && w.molecular_weights != gas.MW
+@inline function _mixture_viscosity_weights!(w, gas, n)
+    if w.molecular_weights != gas.MW
         for j in 1:n,k in 1:n
             w.weight_quarter_ratio[j,k] = sqrt(sqrt(gas.MW[j]/gas.MW[k]))
             w.inverse_phi_denominator[j,k] = inv(sqrt(8*(1+gas.MW[k]/gas.MW[j])))
         end
         copyto!(w.molecular_weights,gas.MW)
     end
+end
+
+@inline function _mixture_viscosity_species!(w, gas, k, logT, sqrtT)
+    @inbounds begin
+        w.viscosity[k] = sqrtT * _transport_polynomial(gas.trans.species_viscosities_poly, k, logT)^2
+        w.root_viscosity[k] = sqrt(w.viscosity[k])
+        w.inverse_root_viscosity[k] = inv(w.root_viscosity[k])
+    end
+end
+
+@inline function _mixture_viscosity_denominator(w, j, k, rk, denominator)
+    @inbounds phi = muladd(rk*w.inverse_root_viscosity[j], w.weight_quarter_ratio[j,k], 1)^2 *
+        w.inverse_phi_denominator[j,k]
+    @inbounds return muladd(w.floored_mole_fraction[j], phi, denominator)
+end
+
+# Wilke viscosity for callers with a valid transport state.
+function _mixture_viscosity!(w::TransportWorkspace, gas::Solution, T, X)
+    n = gas.n_species
+    _mixture_viscosity_weights!(w,gas,n)
     logT = log(T)
     sqrtT = sqrt(T)
-    root,inverse_root,mass_fraction_weight,X_floor =
-        w.root_viscosity,w.inverse_root_viscosity,w.weighted_mole_fraction,w.floored_mole_fraction
     @inbounds for k in 1:n
-        if viscosity_needed
-            w.viscosity[k] = sqrtT * _transport_polynomial(gas.trans.species_viscosities_poly, k, logT)^2
-            root[k] = sqrt(w.viscosity[k])
-            inverse_root[k] = inv(root[k])
+        _mixture_viscosity_species!(w,gas,k,logT,sqrtT)
+        w.floored_mole_fraction[k] = max(X[k],1.0e-20)
+    end
+    viscosity = 0.0
+    @inbounds for k in 1:n
+        denominator = 0.0
+        rk = w.root_viscosity[k]
+        for j in 1:n
+            denominator = _mixture_viscosity_denominator(w,j,k,rk,denominator)
         end
+        viscosity += w.floored_mole_fraction[k] * w.viscosity[k] / denominator
+    end
+    return viscosity
+end
+
+# Unchecked kernel for hot-loop callers that guarantee the public contract.
+function _mixture_transport!(w::TransportWorkspace, gas::Solution, P, T, X, basis::Symbol,
+        ::Val{viscosity_needed}=Val(true)) where {viscosity_needed}
+    n = gas.n_species
+    viscosity_needed && _mixture_viscosity_weights!(w,gas,n)
+    logT = log(T)
+    sqrtT = sqrt(T)
+    mass_fraction_weight,X_floor = w.weighted_mole_fraction,w.floored_mole_fraction
+    @inbounds for k in 1:n
+        viscosity_needed && _mixture_viscosity_species!(w,gas,k,logT,sqrtT)
         w.conductivity[k] = sqrtT * _transport_polynomial(gas.trans.thermal_conductivity_poly, k, logT)
         X_floor[k] = max(X[k], 1.0e-20)
         mass_fraction_weight[k] = X_floor[k]*gas.MW[k]
@@ -173,11 +208,10 @@ function _mixture_transport!(w::TransportWorkspace, gas::Solution, P, T, X, basi
         denominator = 0.0
         invdiff = 0.0
         mass_invdiff = 0.0
-        rk = viscosity_needed ? root[k] : 0.0
+        rk = viscosity_needed ? w.root_viscosity[k] : 0.0
         for j in 1:n
             if viscosity_needed
-                phi = muladd(rk*inverse_root[j], w.weight_quarter_ratio[j,k], 1)^2 * w.inverse_phi_denominator[j,k]
-                denominator = muladd(X_floor[j], phi, denominator)
+                denominator = _mixture_viscosity_denominator(w,j,k,rk,denominator)
             end
             invdiff = muladd(X_floor[j], w.inverse_binary[j,k], invdiff)
             mass_invdiff = muladd(mass_fraction_weight[j], w.inverse_binary[j,k], mass_invdiff)
