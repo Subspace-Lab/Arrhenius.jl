@@ -40,8 +40,11 @@ The resolved Newton preset for every listed kind is:
 | `FreeFlame` | `:auto` | Yes | `false` | Premixed staged ladder (uniform 12/24/48-point starts, locked-temperature retry, refinement; free-flame domain expansion when needed) |
 | `BurnerFlame` (energy-on) | `:auto` | Yes | `false` | Premixed staged ladder without domain expansion |
 | `BurnerFlame` (fixed-T profile) | `:auto` | No | `false` | Cantera `auto=False` refinement loop with compatible Newton/Jacobian settings |
-| `CounterflowDiffusionFlame` | `:auto` | No | `true` | Existing counterflow recovery sequence |
+| `CounterflowDiffusionFlame` | `:auto` | No | `true` | Counterflow recovery and refinement on each initial grid, with mixture-averaged transport and Soret off before solving with the requested transport |
 | `CounterflowPremixedFlame`, `CounterflowTwinPremixedFlame`, `ImpingingJet` | `:auto` | No | `true` | Existing premixed-counterflow recovery sequence |
+
+Diffusion counterflow uses its own transport staging and reports
+`last_solve_options.staged_ladder=false`. The field tracks the premixed staged ladder.
 
 Premixed flames use native Newton settings and the native solve path by default.
 Their `:auto` Jacobian retains the Cantera free-flame endpoint approximation and
