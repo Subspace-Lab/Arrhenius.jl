@@ -272,8 +272,10 @@ end
 
 # Liu–Rogg gray optically thin approximation, with RADCAL/TNF Planck fits.
 # Same coefficients and sign convention as Cantera Flow1D::computeRadiation.
-function _counterflow_radiation!(loss,absorption,f,u,X)
-    fill!(loss,0); fill!(absorption,0)
+function _counterflow_radiation!(loss,absorption,f,u,X;nodes=axes(u,2))
+    if nodes === axes(u,2)
+        fill!(loss,0); fill!(absorption,0)
+    end
     f.radiation_enabled || return
     ico2=findfirst(==("CO2"),f.gas.species_names)
     ih2o=findfirst(==("H2O"),f.gas.species_names)
@@ -284,14 +286,14 @@ function _counterflow_radiation!(loss,absorption,f,u,X)
     # nonlocal Jacobian couplings from perturbing their constrained unknowns.
     boundary=sigma*(f.boundary_emissivities[1]*f.fuel_temperature^4+
         f.boundary_emissivities[2]*f.oxidizer_temperature^4)
-    for j in axes(u,2)
+    for j in nodes
         T=1000*u[1,j]
         kp=0.
         isnothing(ih2o) || (kp+=f.pressure*X[ih2o,j]*_counterflow_planck_polynomial(T,ch2o))
         isnothing(ico2) || (kp+=f.pressure*X[ico2,j]*_counterflow_planck_polynomial(T,cco2))
         absorption[j]=kp
         # Cantera leaves the last inlet entry zero; no energy equation uses it.
-        j<size(u,2) && (loss[j]=2*kp*(2*sigma*T^4-boundary))
+        loss[j]=j<size(u,2) ? 2*kp*(2*sigma*T^4-boundary) : 0.0
     end
 end
 
@@ -360,6 +362,8 @@ mutable struct CounterflowWorkspace{F}
     steps::Vector{Float64}
     radiative_heat_loss::Vector{Float64}
     planck_absorption::Vector{Float64}
+    base_radiative_heat_loss::Vector{Float64}
+    base_planck_absorption::Vector{Float64}
     derivatives::_ConservativeFlameDerivatives
     source_gradient::Matrix{Float64}
     # Raw band Jacobian cache reused across a grid's Newton solves, as Cantera
@@ -382,7 +386,7 @@ function CounterflowWorkspace(f::CounterflowDiffusionFlame)
     B,N=size(f.state)
     n=f.gas.n_species
     return CounterflowWorkspace(FlameWorkspace(adapter),zeros(N-1),zeros(6B-2,B*N),
-        zeros(B,N),zeros(B,N),zeros(N),zeros(N),zeros(N),
+        zeros(B,N),zeros(B,N),zeros(N),zeros(N),zeros(N),zeros(N),zeros(N),
         _ConservativeFlameDerivatives(f.gas,N),zeros(n,n+1),
         zeros(6B-2,B*N),LinearAlgebra.BlasInt[],0,Inf,false,0,
         argmax(@view f.state[2:n+1,1]),argmax(@view f.state[2:n+1,N]),
@@ -526,15 +530,24 @@ composition. Residual counting and the `update_excess` option still apply.
 function counterflow_residual!(residual,f::CounterflowDiffusionFlame,u=f.state,
         w=CounterflowWorkspace(f);previous=nothing,dt=Inf,update_transport=true,
         nodes=eachindex(f.grid),freeze_source=false,update_excess=nodes==eachindex(f.grid),
-        update_properties=true,stats=_counterflow_stats(f))
+        update_properties=true,faces=1:length(f.grid)-1,probe=false,reuse_thermo=false,
+        stats=_counterflow_stats(f))
     stats.residual_evals+=1; COUNTERFLOW_STATS.residual_evals+=1
     p=w.properties
     # Mixture-averaged face viscosities come from the same transport evaluation.
     shared_viscosity=f.transport_model==:mixture_averaged
     if update_properties
-        _flame_properties!(p,f,u;update_transport,nodes,freeze_source,
-            viscosity=shared_viscosity ? w.viscosity : nothing)
-        _counterflow_radiation!(w.radiative_heat_loss,w.planck_absorption,f,u,p.X)
+        if shared_viscosity
+            _flame_properties!(p,f,u;update_transport,nodes,freeze_source,faces,probe,reuse_thermo,
+                viscosity=w.viscosity)
+        else
+            _flame_properties!(p,f,u;update_transport,nodes,freeze_source,faces,probe,reuse_thermo)
+        end
+        if probe
+            _counterflow_radiation!(w.radiative_heat_loss,w.planck_absorption,f,u,p.X;nodes)
+        else
+            _counterflow_radiation!(w.radiative_heat_loss,w.planck_absorption,f,u,p.X)
+        end
     end
     n,N=f.gas.n_species,length(f.grid)
     if update_excess
@@ -552,14 +565,21 @@ function counterflow_residual!(residual,f::CounterflowDiffusionFlame,u=f.state,
             error("two-point control coordinates are not on the current grid")
     end
     if update_properties && update_transport && !shared_viscosity
+        # The multicomponent branch uses p.multi_transport for diffusion and
+        # conductivity, so p.transport.binary, .diffusion and .conductivity
+        # are intentionally left unpopulated here.
         for j in 1:N-1
             Tmid=500*(u[1,j]+u[1,j+1])
             for k in 1:n
-                p.ymid[k]=max(0.,.5*(u[k+1,j]+u[k+1,j+1]))
+                y=max(0.,.5*(u[k+1,j]+u[k+1,j+1]))
+                p.ymid[k]=y
+                p.xmid[k]=y/MW[k]
             end
-            denominator=sum(p.ymid./MW)
-            p.xmid .= p.ymid./MW./denominator
-            w.viscosity[j],_=mixture_transport!(p.transport,f.gas,f.pressure,Tmid,p.xmid)
+            denominator=sum(p.xmid)
+            for k in 1:n
+                p.xmid[k]/=denominator
+            end
+            w.viscosity[j]=_mixture_viscosity!(p.transport,f.gas,Tmid,p.xmid)
         end
     end
     @inbounds for j in 1:N
@@ -646,16 +666,29 @@ end
 # Catalytic walls add surface kinetics and keep the full finite-difference Jacobian.
 _counterflow_hybrid_chemistry(f)=(f isa CounterflowDiffusionFlame || f isa AbstractPremixedCounterflow) &&
     !(f isa CatalyticImpingingJet)
-function _counterflow_probe_columns!(f,u,w,r,components;previous,dt,hybrid,update_properties,restore,stats)
+function _counterflow_probe_columns!(f,u,w,r,components;previous,dt,hybrid,update_properties,
+        restore,local_probe_faces=false,stats)
     B,N=size(u); kl=ku=2B-1
     p=w.properties
+    restore_radiation=local_probe_faces && f.radiation_enabled
     for k in components, color in 1:3
+        face_count=0
         for j in color:3:N
             w.steps[j]=1e-7*max(abs(u[k,j]),k==1 ? .1 : k<=f.gas.n_species+1 ? 1e-5 : .01)
             w.perturbed[k,j]=u[k,j]+w.steps[j]
+            if local_probe_faces
+                # Same-color nodes are three apart and share no faces.
+                for face in max(1,j-1):min(N-1,j)
+                    face_count+=1
+                    p.probe_faces.indices[face_count]=face
+                end
+            end
         end
+        local_probe_faces && (p.probe_faces.count=face_count)
         counterflow_residual!(w.residual_perturbed,f,w.perturbed,w;previous,dt,
-            update_transport=false,nodes=color:3:N,freeze_source=hybrid,update_excess=false,update_properties,stats)
+            update_transport=false,nodes=color:3:N,freeze_source=hybrid,update_excess=false,
+            update_properties,faces=local_probe_faces ? p.probe_faces : (1:N-1),
+            probe=local_probe_faces,reuse_thermo=local_probe_faces && k!=1,stats)
         for j in color:3:N
             column=(j-1)*B+k
             for jj in max(1,j-1):min(N,j+1),kk in 1:B
@@ -667,10 +700,23 @@ function _counterflow_probe_columns!(f,u,w,r,components;previous,dt,hybrid,updat
                 p.rho[j]=p.base_rho[j]
                 @views begin
                     copyto!(p.X[:,j],p.base_X[:,j])
-                    copyto!(p.cp[:,j],p.base_cp[:,j])
-                    copyto!(p.h[:,j],p.base_h[:,j])
-                    copyto!(p.source[:,j],p.base_source[:,j])
+                    if k==1 || !local_probe_faces
+                        copyto!(p.cp[:,j],p.base_cp[:,j])
+                        copyto!(p.h[:,j],p.base_h[:,j])
+                    end
+                    hybrid || copyto!(p.source[:,j],p.base_source[:,j])
                 end
+            end
+            if restore_radiation
+                # In the extracted stencil, j±1 belong to other colors and
+                # retain their base radiation. Restore j before the next probe.
+                w.radiative_heat_loss[j]=w.base_radiative_heat_loss[j]
+                w.planck_absorption[j]=w.base_planck_absorption[j]
+            end
+        end
+        if local_probe_faces
+            @inbounds for face in p.probe_faces
+                copyto!(@view(p.flux[:,face]),@view(p.base_flux[:,face]))
             end
         end
     end
@@ -684,7 +730,9 @@ function _counterflow_jacobian!(f,u,w,r;previous=nothing,dt=Inf,analytic=true)
     fill!(w.band,0)
     copyto!(w.perturbed,u)
     p=w.properties
-    hybrid=analytic && _counterflow_hybrid_chemistry(f)
+    # CatalyticImpingingJet rewrites the final face flux in its residual.
+    local_probe_faces=_counterflow_hybrid_chemistry(f)
+    hybrid=analytic && local_probe_faces
     stats=solver_stats(f)::CounterflowStats  # unwraps premixed and catalytic flows
     skip_properties=f isa CounterflowDiffusionFlame
     _counterflow_probe_columns!(f,u,w,r,n+2:B;previous,dt,hybrid,
@@ -692,9 +740,16 @@ function _counterflow_jacobian!(f,u,w,r;previous=nothing,dt=Inf,analytic=true)
 
     copyto!(p.base_X,p.X); copyto!(p.base_rho,p.rho)
     copyto!(p.base_cp,p.cp); copyto!(p.base_h,p.h); copyto!(p.base_source,p.source)
+    if local_probe_faces
+        copyto!(p.base_flux,p.flux)
+        if f.radiation_enabled
+            copyto!(w.base_radiative_heat_loss,w.radiative_heat_loss)
+            copyto!(w.base_planck_absorption,w.planck_absorption)
+        end
+    end
     _counterflow_probe_columns!(f,u,w,r,1:n+1;previous,dt,hybrid,
-        update_properties=true,restore=true,stats)
-    if skip_properties
+        update_properties=true,restore=true,local_probe_faces,stats)
+    if skip_properties && !local_probe_faces
         # The final species color rewrites every face. Restore the base face
         # flux and radiation once for consecutive builds and recursive FD fallback.
         _flame_properties!(p,f,u;update_transport=false,nodes=1:0)

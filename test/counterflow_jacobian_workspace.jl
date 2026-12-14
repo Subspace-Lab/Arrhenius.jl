@@ -1,5 +1,27 @@
 using Test, Arrhenius
 
+function _check_counterflow_viscosity(gas)
+    w=TransportWorkspace(gas)
+    full=TransportWorkspace(gas)
+    n=gas.n_species
+    for (T,X) in ((300.,fill(1/n,n)),(1100.,[1.;zeros(n-1)]),
+            (2400.,collect(1:n)./sum(1:n)))
+        expected=first(mixture_transport!(full,gas,one_atm,T,X))
+        actual=Arrhenius._mixture_viscosity!(w,gas,T,X)
+        @test reinterpret(UInt64,actual)==reinterpret(UInt64,expected)
+        @test (@allocated Arrhenius._mixture_viscosity!(w,gas,T,X))==0
+        @test w.molecular_weights==gas.MW
+        @test w.weight_quarter_ratio==full.weight_quarter_ratio
+        @test w.inverse_phi_denominator==full.inverse_phi_denominator
+    end
+end
+
+@testset "Counterflow viscosity matches the full Wilke evaluation" begin
+    for mechanism in ("h2o2","gri30")
+        _check_counterflow_viscosity(CreateSolution(joinpath(@__DIR__,"..","mechanism",mechanism*".yaml")))
+    end
+end
+
 # Frozen assembly from 8dd96ffe. Preserve its T/Y-first order and full restores.
 function _reference_counterflow_jacobian!(f,u,w,r;previous=nothing,dt=Inf,analytic=true)
     B,N=size(u); kl=ku=2B-1
@@ -85,13 +107,22 @@ end
                 end
             end
         end
-        if mechanism=="h2o2"
-            f.multicomponent_data=MultiTransportData(path*".multicomponent.npz",gas;mechanism=path)
+        sidecar=path*".multicomponent.npz"
+        hash_source=path
+        if mechanism=="gri30" && !isfile(sidecar) && haskey(ENV,"CANTERA_MULTICOMPONENT_REFERENCE")
+            sidecar=joinpath(ENV["CANTERA_MULTICOMPONENT_REFERENCE"],"gri30-transport.npz")
+            hash_source=nothing # The upstream YAML and repository YAML have different provenance.
+        end
+        if isfile(sidecar)
+            f.multicomponent_data=MultiTransportData(sidecar,gas;mechanism=hash_source)
             for (model,basis,soret) in ((:mixture_averaged,:mass,false),
                     (:mixture_averaged,:mole,true),(:multicomponent,:mole,true))
                 f.transport_model=model; f.flux_gradient_basis=basis; f.soret_enabled=soret
                 _check_counterflow_band(f;analytic=true)
             end
+            _check_counterflow_band(f;analytic=false)
+        end
+        if mechanism=="h2o2"
             twin=CounterflowTwinPremixedFlame(gas;reactants="H2:1.6,O2:1,AR:7",
                 mdot=.12,T=373.,P=.05*one_atm,width=.2)
             _check_counterflow_band(twin;analytic=true)
