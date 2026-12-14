@@ -98,9 +98,35 @@ boundary-block ablation. Free flames retain the Cantera endpoint approximation i
 See [PR #73 (ce6eb0ac)](https://github.com/Subspace-Lab/Arrhenius.jl/pull/73) and
 [Cantera OneDim::evalJacobian](https://github.com/Cantera/cantera/blob/726522be4e2a13454d8415b7ef799d621f665cf3/src/oneD/OneDim.cpp).
 
+### Counterflow diffusion automatic recovery
+
+The automatic solve first uses mixture-averaged transport with Soret diffusion
+disabled, then restores the requested transport for the final solve and refinement.
+Each candidate initial grid must pass its own refinement stage. Failed solves can
+retry on a refined grid with separate budgets for initialization and refinement.
+The final transport solve accepts a converged state without an extinction check.
+See [Cantera's automatic solve](https://github.com/Cantera/cantera/blob/25c1ab1c3/interfaces/cython/cantera/_onedim.py#L1449-L1589)
+and [per-call regrid budget](https://github.com/Cantera/cantera/blob/25c1ab1c3/src/oneD/Sim1D.cpp#L346-L374).
+
+Arrhenius preserves the supplied grid and state on the first attempt, including
+when a caller provides a continuation seed. Cantera regenerates the first guess
+for an ordinary, non-restart solve. If mixture-averaged staging exhausts the
+ladder, Arrhenius restores the initial grid, state, and anchor and retries with
+the requested transport. This second ladder costs extra solves but can preserve
+the burning range of multicomponent flames beyond mixture-averaged extinction.
+
 ### Counterflow pseudo-arclength continuation
 
 Cantera's steady Newton solver limits Jacobian age, rebuilds on failed damping, and uses a weighted RMS correction. Arrhenius carries the unshifted band factorization across continuation steps with the existing age limit of five. Reusing this matrix saves flame Jacobian evaluations while allowing extra backsolves. Row scaling accounts for the large absolute roundoff residuals of high-pressure flame equations. Automatic certification combines this backward-error measure with a small weighted correction. Both the tangent norm and the hyperplane use a mean over state unknowns, so the physical interpretation of an arc step survives grid replication. The bordered corrector uses these policies on each mesh. [Cantera Newton implementation](https://github.com/Cantera/cantera/blob/726522be4e2a13454d8415b7ef799d621f665cf3/src/oneD/MultiNewton.cpp) and [continuation criteria](counterflow_continuation.md).
+
+The step controller targets eight corrector iterations when a Jacobian can be
+reused and five for full Newton. Chord iterations generally converge more slowly
+and cost less than building and factoring another Jacobian. A fresh trace allows
+steps up to ten times its initial step, reducing the work needed to reach a fold
+when the corrector can accept wider advances. Wider steps also reduce the
+resolution of a turning point inferred from the signs of successive parameter
+increments. The arclength controller is specific to Arrhenius. Cantera's
+counterflow continuation example uses two-point temperature control.
 
 The four spatial thresholds follow the [Cantera counterflow continuation example](https://github.com/Cantera/cantera/blob/726522be4e2a13454d8415b7ef799d621f665cf3/samples/python/onedim/diffusion_flame_continuation.py#L50-L51). Adaptive `two_point_control!` delegates refinement to the 40-pass loop in `solve!`. Adaptive `pseudo_arclength!` uses the same spatial criteria and defaults to one pass because each changed grid entails a bordered re-convergence and tangent solve. Successive accepted steps can finish resolving a steep front. `regrid_interval` controls the check frequency and `regrid_passes` caps the work per check. A zero-length arc correction permits the parameter to move at a fold. A fresh factorization checks the new state and supplies its oriented tangent. Only iterations on the advancing step determine the next step size. [Cantera progressive mesh refinement](https://cantera.org/stable/reference/onedim/grid-refinement.html) and [counterflow continuation controls](counterflow_continuation.md#Adaptive-grids).
 

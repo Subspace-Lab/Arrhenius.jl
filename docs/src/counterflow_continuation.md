@@ -38,7 +38,7 @@ For a fixed-grid H₂/O₂ trace, run `example/flames/counterflow_two_point_cont
 
 ```julia
 curve = pseudo_arclength!(flame; parameter=:inlet_flux_scale, direction=1,
-    steps=140, ds=0.05, min_ds=0.002, max_ds=0.1,
+    steps=140, ds=0.05, min_ds=0.002, max_ds=0.5,
     stop_after_turning_points=1, steps_after_turning_point=2)
 stats = continuation_stats(flame)
 ```
@@ -65,7 +65,7 @@ A failed correction or residual check restores the accepted solution on the prec
 
 ### Step size, termination, and statistics
 
-After acceptance the step multiplier is `sqrt(target_corrector_iters / iterations)`, limited to `[0.7, 1.25]`. The default target is five. The next step stays within `[min_ds, max_ds]`. A failed attempt halves the step down to `min_ds`. Failure at that minimum raises an error with the flame at its last accepted state. The bounded step adaptation and limit-point stop follow the engineering uses of arc-length control. [ANSYS ARCLEN](https://ansyshelp.ansys.com/public/Views/Secured/corp/v252/en/ans_cmd/Hlp_C_ARCLEN.html) and [ARCTRM](https://ansyshelp.ansys.com/public/Views/Secured/corp/v252/en/ans_cmd/Hlp_C_ARCTRM.html).
+After acceptance the step multiplier is `sqrt(target_corrector_iters / iterations)`, limited to `[0.7, 1.25]`. The target defaults to eight with Jacobian reuse (`jacobian_age > 0`) and five with full Newton (`jacobian_age=0`). An explicit target overrides that choice. The next step stays within `[min_ds, max_ds]`. On a fresh trace the bounds default to `ds/16` and `10ds`, which are `0.003125` and `0.5` for the default `ds=0.05`. A failed attempt halves the step down to `min_ds`. Failure at that minimum raises an error with the flame at its last accepted state. The bounded step adaptation and limit-point stop follow the engineering uses of arc-length control. [ANSYS ARCLEN](https://ansyshelp.ansys.com/public/Views/Secured/corp/v252/en/ans_cmd/Hlp_C_ARCLEN.html) and [ARCTRM](https://ansyshelp.ansys.com/public/Views/Secured/corp/v252/en/ans_cmd/Hlp_C_ARCTRM.html).
 
 | Option | Stopping condition |
 |---|---|
@@ -86,7 +86,7 @@ Each arclength point owns its grid. Saving an earlier point uses that point's gr
 
 Use `save_continuation_checkpoint(path, flame, point; parameter)` to save the grid, state, parameter, physical tangent, arclength, next step, and metric scales. Resume with `pseudo_arclength!(flame; restart=path, steps=...)`. The v1 loader verifies mechanism, flame kind, species order, and boundary conditions. Checkpoints support pressure and inlet-flux continuation with two-point control disabled. Pass any desired stopping options again on restart. See `example/flames/counterflow_pseudo_arclength.jl`.
 
-The v1 format restores the state and parameter scale and reconstructs component weights from the saved state. A point with a reusable chord also stores its linearization state, parameter and age. Restart rebuilds that band once to reproduce the next correction. Earlier v1 files start with a cold cache. Pass an explicit parameter scale again to keep it fixed in the resumed call. Older v1 tangents are normalized in the current metric. Later accepted points can differ from an uninterrupted run, particularly with large arc steps or when resuming across solver versions.
+The v1 format restores the state and parameter scale and reconstructs component weights from the saved state. Restart uses the saved next step, minimum, and maximum unless the call overrides them. For example, a checkpoint with a maximum step of `0.1` retains that cap on restart. The target comes from the resuming call's `jacobian_age` unless the call specifies `target_corrector_iters`. A point with a reusable chord also stores its linearization state, parameter and age. Restart rebuilds that band once to reproduce the next correction. Earlier v1 files start with a cold cache. Pass an explicit parameter scale again to keep it fixed in the resumed call. Older v1 tangents are normalized in the current metric. Later accepted points can differ from an uninterrupted run, particularly with large arc steps or when resuming across solver versions.
 
 ## Literature
 

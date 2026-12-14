@@ -207,6 +207,96 @@ end
         @test !f.converged && isempty(f.fixed_temperature)
     end
 
+    @testset "Automatic ladder retries failed refinement" begin
+        f=deepcopy(seed)
+        grids=Int[]
+        function steady!(flow;kwargs...)
+            push!(grids,length(flow.grid))
+            return length(flow.grid)!=13
+        end
+        function refine!(flow;kwargs...)
+            length(flow.grid) in (12,24) || return false
+            z=range(first(flow.grid),last(flow.grid);length=length(flow.grid)+1)
+            Arrhenius._counterflow_reset!(flow,collect(z))
+            return true
+        end
+        try
+            solve!(f;_steady_solve=steady!,_refine! = refine!)
+        catch e
+            # If the failed refined solve escapes the ladder, the checks below
+            # should report both the missing retry and lack of convergence.
+            e isa ErrorException && e.msg=="native counterflow solver failed on 13 points" || rethrow()
+        end
+        @test f.converged
+        @test grids==[12,13,24,25]
+        @test length(f.grid)==25
+    end
+
+    @testset "Automatic transport staging and restoration" begin
+        mechanism=joinpath(@__DIR__,"..","mechanism","h2o2.yaml")
+        data=MultiTransportData(mechanism*".multicomponent.npz",gas;mechanism)
+        for model in (:multicomponent,:mixture_averaged)
+            f=deepcopy(seed)
+            set_transport!(f,model;data,soret=true)
+            stages=Tuple{Symbol,Bool}[]
+            function interrupt(k)
+                stage=(f.transport_model,f.soret_enabled)
+                (isempty(stages) || last(stages)!=stage) && push!(stages,stage)
+            end
+            solve!(f;refine_grid=false,interrupt)
+            @test stages==[(:mixture_averaged,false),(model,true)]
+            @test (f.transport_model,f.soret_enabled)==(model,true)
+            @test f.converged
+            @test norm(counterflow_residual!(similar(f.state),f),Inf)<1e-8
+
+            requested=Arrhenius._counterflow_workspace(f)
+            requested.jac_valid=true
+            staged=Ref(requested)
+            function stop_in_mix(k)
+                @test (f.transport_model,f.soret_enabled)==(:mixture_averaged,false)
+                staged[]=Arrhenius._counterflow_workspace(f)
+                staged[].jac_valid=true
+                throw(CounterflowTestInterrupt())
+            end
+            @test_throws CounterflowTestInterrupt solve!(f;refine_grid=false,interrupt=stop_in_mix)
+            @test (f.transport_model,f.soret_enabled)==(model,true)
+            @test !f.converged && !requested.jac_valid && !staged[].jac_valid
+        end
+    end
+
+    @testset "Transport fallback starts from the original iterate" begin
+        f=deepcopy(seed)
+        mechanism=joinpath(@__DIR__,"..","mechanism","h2o2.yaml")
+        data=MultiTransportData(mechanism*".multicomponent.npz",gas;mechanism)
+        set_transport!(f,:multicomponent;data,soret=true)
+        f.grid[2]=nextfloat(f.grid[2])
+        f.state[1,3]=nextfloat(f.state[1,3])
+        f.anchor=3
+        grid,state=copy(f.grid),copy(f.state)
+        fuel,oxidizer=copy(f.fuel_Y),copy(f.oxidizer_Y)
+        mix_grids=Int[]
+        function steady!(flow;timestep,kwargs...)
+            if !flow.soret_enabled
+                push!(mix_grids,length(flow.grid))
+                flow.state[1,3]=0.5
+                flow.grid[2]=nextfloat(flow.grid[2])
+                flow.anchor=1
+                timestep[]=1.0
+                return false
+            end
+            @test flow.transport_model===:multicomponent
+            @test reinterpret(UInt64,flow.grid)==reinterpret(UInt64,grid)
+            @test reinterpret(UInt64,flow.state)==reinterpret(UInt64,state)
+            @test flow.anchor==3 && isempty(flow.fixed_temperature)
+            @test timestep[]==2e-5
+            @test isequal(flow.fuel_Y,fuel) && isequal(flow.oxidizer_Y,oxidizer)
+            return true
+        end
+        solve!(f;initial_time_step=2e-5,_steady_solve=steady!,_refine! = (args...;kwargs...)->false)
+        @test mix_grids==[12,12,24,24,48,48]
+        @test f.converged && f.soret_enabled
+    end
+
     @testset "Adaptive continuation and rollback" begin
         f=deepcopy(seed)
         f.anchor=length(f.grid)-1

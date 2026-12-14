@@ -1286,8 +1286,11 @@ end
 
 """
 Solve the native axisymmetric counterflow diffusion flame. With `auto=true`,
-recover failed or extinguished coarse-grid solves using the native prescribed
-initial temperature profile, then progressively finer initial grids. Failure to
+recover failed or extinguished solves using the native prescribed initial
+temperature profile and progressively finer initial grids, refining within
+each attempt. For multicomponent transport or Soret diffusion, first try the
+ladder with mixture-averaged transport and Soret disabled. If that ladder
+fails, retry from the original state with the requested transport. Failure to
 find a burning solution raises an error and leaves `converged=false`.
 With `auto=false`, a converged extinguished state is returned for extinction
 continuation. Two-point control always retains the current branch and disables
@@ -1340,12 +1343,27 @@ function _bump_counterflow_solve_generation!(f::CounterflowDiffusionFlame)
     end
 end
 
+function _counterflow_refine_passes!(f, steady!, retry_on_regrid!; refine_grid, loglevel,
+        initial_time_step, timestep, check_extinct, refine!)
+    regrids=0
+    for pass in 1:40
+        (!refine_grid || !refine!(f)) && return (:ok, nothing)
+        timestep[]=initial_time_step
+        loglevel>0 && println("Counterflow solve on ",length(f.grid)," points")
+        success,regrids=retry_on_regrid!(f,steady!(f),regrids)
+        success || return (:failed, "native counterflow solver failed on $(length(f.grid)) points")
+        check_extinct && extinct(f) && return (:extinct, "counterflow flame extinguished during refinement")
+    end
+    return (:pass_limit, "counterflow refinement did not finish")
+end
+
 function _solve_counterflow_diffusion!(f::CounterflowDiffusionFlame;refine_grid=true,ratio=4.,slope=.2,curve=.3,prune=0.,
         max_points=1200,max_time_steps=800,loglevel=0,
         initial_time_step=_COUNTERFLOW_INITIAL_TIME_STEP,auto=true,
         time_step_growth_factor=1.5,time_step_growth_strategy=:fixed_growth,
         time_step_callback=nothing,time_step_regrid=0,jacobian_mode=:auto,interrupt=nothing,
         _transient_update! = _counterflow_transient_update!,
+        _steady_solve = _counterflow_steady!, _refine! = _refine_flame!,
         newton_options=nothing,cantera_compatible::Bool=false)
     _check_counterflow_refine_criteria(ratio,slope,curve,prune)
     isfinite(initial_time_step) && initial_time_step>0 || throw(ArgumentError("positive finite initial time step required"))
@@ -1362,7 +1380,7 @@ function _solve_counterflow_diffusion!(f::CounterflowDiffusionFlame;refine_grid=
         step_callback=time_step_callback,analytic=jacobian_mode!==:finite_difference,newton_options,
         interrupt,eval_count=isnothing(interrupt) ? nothing : Ref(0))
     timestep=Ref(Float64(initial_time_step))
-    steady!(flow)=_counterflow_steady!(flow;max_time_steps,timestep,loglevel,controls...,
+    steady!(flow)=_steady_solve(flow;max_time_steps,timestep,loglevel,controls...,
         newton_maxiters=newton_options.counterflow_steady_maxiters,
         transient_newton_maxiters=newton_options.counterflow_transient_maxiters,
         transient_update! = _transient_update!)
@@ -1376,74 +1394,103 @@ function _solve_counterflow_diffusion!(f::CounterflowDiffusionFlame;refine_grid=
     f.converged=false
     initial_N=length(f.grid)
     attempts=auto && refine_grid ? unique(vcat(initial_N,[N for N in (12,24,48) if N>initial_N])) : [initial_N]
-    burning=false
-    regrids=0
-    for (attempt,N) in enumerate(attempts)
-        N<=max_points || error("counterflow initialization exceeds max_points=$max_points")
-        if attempt>1
-            _counterflow_reset!(f,collect(range(f.grid[1],f.grid[end];length=N)))
+    zmin,zmax=f.grid[1],f.grid[end]
+    refine!(flow)=_refine!(flow;ratio,slope,curve,prune,max_points)
+    function retry_on_regrid!(flow,success,regrids)
+        while !success && refine_grid && regrids<time_step_regrid && refine!(flow)
+            regrids+=1
+            _counterflow_stats(flow).regrids+=1
+            COUNTERFLOW_STATS.regrids+=1
             timestep[]=initial_time_step
+            loglevel>0 && println("Counterflow regrid retry on ",length(flow.grid)," points")
+            success=steady!(flow)
         end
-        # Match Cantera SteadyStateSystem::solve (`double dt = m_tstep;`):
-        # each refined grid starts pseudo-time stepping from initial_time_step.
+        return success,regrids
+    end
+    refine_passes!(flow;check_extinct)=_counterflow_refine_passes!(flow,steady!,retry_on_regrid!;
+        refine_grid,loglevel,initial_time_step,timestep,check_extinct,refine!)
+    function solve_on_grid!(flow)
         timestep[]=initial_time_step
-        loglevel>0 && println("Counterflow solve on ",length(f.grid)," points")
-        success=steady!(f)
-        if auto && (!success || extinct(f))
-            _counterflow_stats(f).recoveries+=1; COUNTERFLOW_STATS.recoveries+=1
-            loglevel>0 && println("Recovering with the native initial temperature profile")
-            _counterflow_reset!(f,copy(f.grid))
-            f.fixed_temperature=temperature(f)
+        loglevel>0 && println("Counterflow solve on ",length(flow.grid)," points")
+        return steady!(flow)
+    end
+    function solve_ladder!(flow)
+        last_error=auto ? "native counterflow solver did not find a burning solution" :
+            "native counterflow continuation solver did not converge"
+        for (attempt,N) in enumerate(attempts)
+            regrids=0
+            N<=max_points || error("counterflow initialization exceeds max_points=$max_points")
+            if attempt>1
+                _counterflow_reset!(flow,collect(range(zmin,zmax;length=N)))
+            end
+            success=solve_on_grid!(flow)
+            if auto && (!success || extinct(flow))
+                _counterflow_stats(flow).recoveries+=1
+                COUNTERFLOW_STATS.recoveries+=1
+                loglevel>0 && println("Recovering with the native initial temperature profile")
+                _counterflow_reset!(flow,copy(flow.grid))
+                flow.fixed_temperature=temperature(flow)
+                timestep[]=initial_time_step
+                success=try
+                    steady!(flow)
+                finally
+                    empty!(flow.fixed_temperature)
+                end
+                if success
+                    timestep[]=initial_time_step
+                    success=steady!(flow)
+                end
+            end
+            success,_=retry_on_regrid!(flow,success,regrids)
+            if !success || (auto && extinct(flow))
+                last_error=auto ? "native counterflow solver did not find a burning solution" :
+                    "native counterflow continuation solver did not converge"
+                continue
+            end
+            status,last_error=refine_passes!(flow;check_extinct=auto)
+            status===:ok && return nothing
+        end
+        return last_error
+    end
+    staged_transport=auto && (f.transport_model===:multicomponent || f.soret_enabled)
+    if staged_transport
+        saved_model,saved_soret=f.transport_model,f.soret_enabled
+        saved_grid0=copy(f.grid)
+        saved_state0=copy(f.state)
+        saved_anchor0=f.anchor
+        mix_error=try
+            f.transport_model=:mixture_averaged
+            f.soret_enabled=false
+            _invalidate_counterflow_jacobian!(f)
+            solve_ladder!(f)
+        finally
+            f.transport_model=saved_model
+            f.soret_enabled=saved_soret
+            _invalidate_counterflow_jacobian!(f)
+        end
+        if isnothing(mix_error)
+            success,_=retry_on_regrid!(f,solve_on_grid!(f),0)
+            success || error("native counterflow solver failed on $(length(f.grid)) points")
+            _,last_error=refine_passes!(f;check_extinct=false)
+        else
+            loglevel>0 && println("Retrying the counterflow ladder with requested transport")
+            f.grid=copy(saved_grid0)
+            f.state=copy(saved_state0)
+            f.anchor=saved_anchor0
+            empty!(f.fixed_temperature)
             timestep[]=initial_time_step
-            success=try
-                steady!(f)
-            finally
-                empty!(f.fixed_temperature)
-            end
-            if success
-                timestep[]=initial_time_step
-                success=steady!(f)
-            end
+            last_error=solve_ladder!(f)
         end
-        burning=success && (!auto || !extinct(f))
-        # Cantera's time_step_regrid also covers the initial grid: refine the
-        # failed state and retry while refinement changes the grid.
-        while !success && refine_grid && regrids<time_step_regrid &&
-                _refine_flame!(f;ratio,slope,curve,prune,max_points)
-            regrids+=1; _counterflow_stats(f).regrids+=1; COUNTERFLOW_STATS.regrids+=1;
-                timestep[]=initial_time_step
-            loglevel>0 && println("Counterflow regrid retry on ",length(f.grid)," points")
-            success=steady!(f)
-            burning=success && (!auto || !extinct(f))
-        end
-        burning && break
+    else
+        last_error=solve_ladder!(f)
     end
-    burning || error(auto ? "native counterflow solver did not find a burning solution" :
-        "native counterflow continuation solver did not converge")
-    for pass in 1:40
-        if !refine_grid || !_refine_flame!(f;ratio,slope,curve,prune,max_points)
-            if !isnothing(f.control_points)
-                f.fuel_mass_flux=f.state[end,1]
-                f.oxidizer_mass_flux=-f.state[end,end]
-            end
-            f.converged=true
-            return f
-        end
-        # Match Cantera SteadyStateSystem::solve (`double dt = m_tstep;`):
-        # each refined grid starts pseudo-time stepping from initial_time_step.
-        timestep[]=initial_time_step
-        loglevel>0 && println("Counterflow solve on ",length(f.grid)," points")
-        while !steady!(f)
-            # Cantera's time_step_regrid: refine the failed state and retry.
-            regrids<time_step_regrid && _refine_flame!(f;ratio,slope,curve,prune,max_points) ||
-                error("native counterflow solver failed on $(length(f.grid)) points")
-            regrids+=1; _counterflow_stats(f).regrids+=1; COUNTERFLOW_STATS.regrids+=1;
-                timestep[]=initial_time_step
-            loglevel>0 && println("Counterflow regrid retry on ",length(f.grid)," points")
-        end
-        auto && extinct(f) && error("counterflow flame extinguished during refinement")
+    isnothing(last_error) || error(last_error)
+    if !isnothing(f.control_points)
+        f.fuel_mass_flux=f.state[end,1]
+        f.oxidizer_mass_flux=-f.state[end,end]
     end
-    error("counterflow refinement did not finish")
+    f.converged=true
+    return f
 end
 
 export CounterflowDiffusionFlame, CounterflowWorkspace, CounterflowStats, COUNTERFLOW_STATS, counterflow_residual!, spread_rate, pressure_curvature, extinct
