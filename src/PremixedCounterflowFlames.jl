@@ -29,6 +29,9 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 abstract type AbstractPremixedCounterflow end
+
+_has_one_point_control(f::AbstractPremixedCounterflow) = _has_one_point_control(f.flow)
+_one_point_storage(f::AbstractPremixedCounterflow) = f.flow
 solver_stats(f::AbstractPremixedCounterflow)=solver_stats(f.flow)
 solver_options(f::AbstractPremixedCounterflow)=solver_stats(f).last_solve_options
 
@@ -56,6 +59,18 @@ end
     setproperty!(getfield(f,:flow),name,value)
 Base.propertynames(f::AbstractPremixedCounterflow,private::Bool=false) =
     (propertynames(getfield(f,:flow),private)...,:flow,:configuration)
+
+set_two_point_control!(::Union{CounterflowPremixedFlame,CounterflowTwinPremixedFlame};kwargs...) =
+    throw(ArgumentError("two-point control is only supported for CounterflowDiffusionFlame"))
+
+set_one_point_control!(f::Union{CounterflowPremixedFlame,CounterflowTwinPremixedFlame};kwargs...) =
+    _set_one_point_control!(f;kwargs...)
+disable_one_point_control!(f::Union{CounterflowPremixedFlame,CounterflowTwinPremixedFlame}) =
+    _disable_one_point_control!(f)
+set_one_point_control!(::AbstractPremixedCounterflow;kwargs...) =
+    throw(ArgumentError("one-point control requires opposed jets or a twin flame"))
+disable_one_point_control!(::AbstractPremixedCounterflow) =
+    throw(ArgumentError("one-point control requires opposed jets or a twin flame"))
 
 function _premixed_counterflow_storage(gas;reactants,mdot_reactants,mdot_products,
         T_reactants,P,width,grid,boundary,products=nothing,T_products=nothing,
@@ -118,7 +133,7 @@ function _premixed_counterflow_storage(gas;reactants,mdot_reactants,mdot_product
     state[end,1]=mdot_reactants; state[end,end]=-mdot_products
     return CounterflowDiffusionFlame(gas,z,Float64(P),Float64(T_reactants),Tright,
         Y,Yright,Float64(mdot_reactants),Float64(mdot_products),state,1,argmax(Y),false,
-        :mixture_averaged,false,nothing,:mole,Float64[],false,(0.,0.),nothing)
+        :mixture_averaged,false,nothing,:mole,Float64[],false,(0.,0.),nothing,nothing)
 end
 
 """
@@ -262,6 +277,7 @@ _counterflow_growth_residual!(r,f::ImpingingJet,x,w;previous=nothing,dt=Inf) =
     throw(ArgumentError("residual-ratio growth is not supported for ImpingingJet until its Surf1D wall residual is reconstructed"))
 
 function _counterflow_growth_residual!(r,f::CounterflowTwinPremixedFlame,x,w;previous=nothing,dt=Inf)
+    _has_control(f) && return counterflow_residual!(r,f,x,w;previous,dt,update_excess=false)
     _counterflow_growth_residual!(r,f.flow,x,w;previous,dt,update_excess=false)
     # Symm1D::eval replaces the storage-inlet Dirichlet rows at the symmetry
     # plane with zero-gradient rows, except the current excess-species closure.
@@ -311,6 +327,7 @@ function _premixed_counterflow_steady!(f;kwargs...)
     catch error
         # A singular coarse-grid factorization is a failed initialization.
         error isa LinearAlgebra.LAPACKException || rethrow()
+        _has_one_point_control(f) && error.info <= 0 && rethrow()
         return false
     end
 end
@@ -326,6 +343,7 @@ function _refine_axisymmetric!(f;ratio,slope,curve,prune,grid_min,max_points,int
     spacing=diff(z)
     threshold=sqrt(eps(Float64))
     for k in 1:B
+        _has_one_point_control(f) && !_flame_refine_active(f.flow,k) && continue
         values=k==B ? velocity(f) : k==1 ? temperature(f) :
             k==B-2 ? spread_rate(f) : k==B-1 ? pressure_curvature(f) : @view(u[k,:])
         lo,hi=extrema(values)
@@ -370,6 +388,7 @@ function _refine_axisymmetric!(f;ratio,slope,curve,prune,grid_min,max_points,int
         j>2 && z[j+1]-z[j-1]>ratio*spacing[j-2] && (keep[j]=1)
         j<N-1 && z[j+1]-z[j-1]>ratio*spacing[j+1] && (keep[j]=1)
     end
+    _has_one_point_control(f) && _flame_refine_protect!(keep,f.flow)
     for j in 3:N-1
         keep[j]==-1 && keep[j-1]==-1 && (keep[j]=1)
     end
@@ -393,6 +412,7 @@ function _refine_axisymmetric!(f;ratio,slope,curve,prune,grid_min,max_points,int
     end
     length(newgrid)<=max_points || error("axisymmetric refinement exceeds max_points=$max_points")
     f.grid=newgrid; f.state=reduce(hcat,columns); f.anchor=1
+    _has_one_point_control(f) && _invalidate_counterflow_jacobian!(f.flow)
     return true
 end
 
@@ -408,7 +428,8 @@ function solve!(f::AbstractPremixedCounterflow;refine_grid=true,ratio=3.,slope=.
         initial_time_step=Arrhenius._COUNTERFLOW_INITIAL_TIME_STEP,auto=true,
         time_step_growth_factor=1.5,time_step_growth_strategy=:fixed_growth,
         time_step_callback=nothing,time_step_regrid=0,jacobian_mode=:auto,
-        refinement_interpolation=:velocity,newton_options=nothing,cantera_compatible::Bool=false)
+        refinement_interpolation=:velocity,newton_options=nothing,cantera_compatible::Bool=false,
+        interrupt=nothing)
     isfinite(ratio)&&ratio>1 && 0<slope<=1 && 0<curve<=1 || throw(ArgumentError("invalid refinement criteria"))
     isfinite(initial_time_step)&&initial_time_step>0 || throw(ArgumentError("positive initial time step required"))
     isfinite(prune)&&prune<=min(slope,curve) && isfinite(grid_min)&&grid_min>0 ||
@@ -420,14 +441,20 @@ function solve!(f::AbstractPremixedCounterflow;refine_grid=true,ratio=3.,slope=.
     interpolate_velocity=refinement_interpolation===:velocity
     time_step_growth_strategy===:residual_ratio &&
         throw(ArgumentError("residual-ratio growth is unsupported for $(typeof(f)) until Cantera boundary-residual parity is validated"))
+    if _has_one_point_control(f)
+        _validate_one_point_grid(f)
+        auto=false
+    end
     newton_options=Arrhenius._newton_policy(newton_options,cantera_compatible)
     reset!(_counterflow_stats(f))  # per-flame counters report this solve only
+    _bump_counterflow_solve_generation!(f.flow)
     _counterflow_stats(f).last_solve_options=(;jacobian_mode,newton_options,
         staged_ladder=false,auto,refine_grid,ratio,slope,curve,prune,grid_min,max_points,
         max_time_steps,loglevel,initial_time_step,time_step_growth_factor,
         time_step_growth_strategy,time_step_callback,time_step_regrid,refinement_interpolation)
     controls=(;growth_factor=time_step_growth_factor,growth_strategy=time_step_growth_strategy,
-        step_callback=time_step_callback,analytic=jacobian_mode!==:finite_difference,newton_options)
+        step_callback=time_step_callback,analytic=jacobian_mode!==:finite_difference,newton_options,
+        interrupt,eval_count=isnothing(interrupt) ? nothing : Ref(0))
     # The shared counterflow driver counts only successful time steps toward
     # Cantera's steady-retry cadence (SteadyStateSystem::timeStep).
     steady!(flow)=_premixed_counterflow_steady!(flow;max_time_steps,timestep,loglevel,controls...,
@@ -437,7 +464,7 @@ function solve!(f::AbstractPremixedCounterflow;refine_grid=true,ratio=3.,slope=.
     timestep=Ref(Float64(initial_time_step))
     initial_N=length(f.grid)
     attempts=auto&&refine_grid ? unique(vcat(initial_N,[N for N in (12,24,48) if N>initial_N])) : [initial_N]
-    require_burning=!(f isa ImpingingJet && f.configuration.initial_products==:inlet)
+    require_burning=!_has_one_point_control(f) && !(f isa ImpingingJet && f.configuration.initial_products==:inlet)
     acceptable()=!require_burning || !extinct(f)
     success=false
     regrids=0
@@ -470,6 +497,7 @@ function solve!(f::AbstractPremixedCounterflow;refine_grid=true,ratio=3.,slope=.
     success && acceptable() || error("native premixed counterflow solver failed")
     for pass in 1:40
         if !refine_grid || !_refine_axisymmetric!(f;ratio,slope,curve,prune,grid_min,max_points,interpolate_velocity)
+            _has_one_point_control(f) && _store_one_point_fluxes!(f)
             f.converged=true
             return f
         end

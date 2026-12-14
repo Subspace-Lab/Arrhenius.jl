@@ -272,7 +272,7 @@ function two_point_control!(f::CounterflowDiffusionFlame; max_steps=1000,
         ratio=4.,slope=.1,curve=.2,prune=.05,max_points=1200,interrupt=nothing,
         max_consecutive_errors=3, max_time_steps=100, initial_time_step=1.0e-5, loglevel=0,
         newton_options=nothing,cantera_compatible::Bool=false,reject_branch_reversal::Bool=true)
-    (f.converged && isnothing(f.control_points)) ||
+    (f.converged && !_has_control(f)) ||
         throw(ArgumentError("two-point continuation requires a converged flame with control disabled"))
     max_steps>=1 && max_consecutive_errors>=1 ||
         throw(ArgumentError("max_steps and max_consecutive_errors must be positive"))
@@ -463,7 +463,62 @@ function _continuation_strain_rate(f,u)
     return maximum(abs.(diff(v)./diff(f.grid)))
 end
 
+"""
+    extinction_strain_rates(f)
+
+Return the maximum absolute axial velocity gradient, its maxima on each side
+of the thermal peak, the global strain rate, and the characteristic premixed
+strain rate, all in s⁻¹. A twin flame reports the same maximum on both sides
+and uses twice the inlet speed divided by the half-width for global strain.
+On a converged twin, the inlet speed follows from the stored fuel mass flux.
+
+The characteristic rate is absent (nothing) for diffusion flames and NaN for
+premixed profiles without a resolvable upstream preheat interval.
+"""
+function extinction_strain_rates(f::Union{CounterflowDiffusionFlame,CounterflowPremixedFlame,CounterflowTwinPremixedFlame})
+    z, u = f.grid, f.state
+    n, N = f.gas.n_species, length(z)
+    v = Vector{Float64}(undef, N)
+    # Use the same accumulation and arithmetic as the existing diffusion maximum.
+    for j in 1:N
+        sumY_over_MW = 0.
+        for k in 1:n
+            sumY_over_MW += u[k+1,j]/f.gas.MW[k]
+        end
+        v[j] = u[end,j]*R*(1000u[1,j])*sumY_over_MW/f.pressure
+    end
+    rates = map(1:N) do j
+        lo, hi = max(j-1,1), min(j+1,N)
+        return (v[hi]-v[lo])/(z[hi]-z[lo])
+    end
+    peak = argmax(@view u[1,:])
+    twin = f isa CounterflowTwinPremixedFlame
+    max_axial_strain_rate = maximum(abs, rates)
+    fuel_max_strain_rate = maximum(abs, @view rates[1:peak])
+    oxidizer_max_strain_rate = twin ? fuel_max_strain_rate : maximum(abs, @view rates[peak:end])
+    # Match the existing diffusion mean's velocity accumulation at the inlets.
+    endpoint_velocity = velocity(f)
+    global_strain_rate = (twin ? 2*abs(endpoint_velocity[1]) :
+        abs(endpoint_velocity[1])+abs(endpoint_velocity[end]))/(z[end]-z[1])
+    characteristic_strain_rate = if twin
+        try
+            twin_flame_diagnostics(f).characteristic_strain_rate
+        catch err
+            err isa ArgumentError ? NaN : rethrow()
+        end
+    elseif f isa CounterflowPremixedFlame
+        preheat = peak > 1 ? argmin(@view v[1:peak-1]) : 1
+        preheat > 1 && !extinct(f) ?
+            maximum(abs, diff(v[1:preheat])./diff(z[1:preheat])) : NaN
+    else
+        nothing
+    end
+    return (;max_axial_strain_rate, fuel_max_strain_rate, oxidizer_max_strain_rate,
+        global_strain_rate, characteristic_strain_rate)
+end
+
 function _continuation_parameter(f,name::Symbol,fluxbase=nothing)
+    _has_one_point_control(f) && throw(ArgumentError("disable one-point control before pseudo-arclength continuation"))
     name in (:fuel_mass_flux,:oxidizer_mass_flux,:pressure,:inlet_flux_scale,:control_temperature) ||
         throw(ArgumentError("parameter must be :fuel_mass_flux, :oxidizer_mass_flux, :pressure, :inlet_flux_scale, or :control_temperature"))
     if name===:control_temperature
@@ -792,7 +847,7 @@ function save_continuation_checkpoint(path::AbstractString,f,point::CounterflowC
     param=Symbol(parameter); b=_continuation_base(f)
     param in (:fuel_mass_flux,:oxidizer_mass_flux,:pressure,:inlet_flux_scale) ||
         throw(ArgumentError("unsupported continuation checkpoint parameter"))
-    isnothing(b.control_points) || throw(ArgumentError("two-point control checkpoint is unsupported"))
+    !_has_control(b) || throw(ArgumentError("checkpoints with temperature control are unsupported"))
     grid = isempty(point.grid) ? copy(b.grid) : copy(point.grid)
     length(grid) == size(point.state, 2) || throw(DimensionMismatch("checkpoint grid/state length mismatch"))
     length(grid) >= 5 && all(isfinite, grid) && all(>(0), diff(grid)) || throw(ArgumentError("invalid checkpoint grid"))
@@ -827,7 +882,7 @@ function restore_continuation_checkpoint!(f,path::AbstractString)
     _continuation_text(a,"mechanism_signature_utf8")==_continuation_mechanism_signature(f) || throw(ArgumentError("continuation checkpoint mechanism mismatch"))
     _continuation_text(a,"species_names_utf8")==join(f.gas.species_names,"\n") || throw(ArgumentError("continuation checkpoint species order mismatch"))
     _continuation_text(a,"boundary_signature_utf8")==_continuation_boundary_signature(f) || throw(ArgumentError("continuation checkpoint boundary mismatch"))
-    isnothing(b.control_points) || throw(ArgumentError("disable two-point control before checkpoint restart"))
+    !_has_control(b) || throw(ArgumentError("disable temperature control before checkpoint restart"))
     z=vec(Float64.(a["grid"])); u=Matrix{Float64}(a["state"]); tu=Matrix{Float64}(a["tangent_state"]); n=f.gas.n_species
     length(z)>=5 && all(isfinite,z) && all(>(0),diff(z)) || throw(ArgumentError("invalid checkpoint grid"))
     size(u)==(n+4,length(z)) && all(isfinite,u) || throw(DimensionMismatch("invalid checkpoint state"))
@@ -991,6 +1046,7 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
         regrid_interval::Int=1, regrid_passes::Int=1)
     (f isa CounterflowDiffusionFlame || f isa CounterflowPremixedFlame || f isa CounterflowTwinPremixedFlame) ||
         throw(ArgumentError("pseudo-arclength is implemented for diffusion, opposed premixed, and twin premixed flames"))
+    _has_one_point_control(f) && throw(ArgumentError("disable one-point control before pseudo-arclength continuation"))
     residual_norm in (:auto, :scaled, :inf) || throw(ArgumentError("residual_norm must be :auto, :scaled, or :inf"))
     jacobian_age >= 0 || throw(ArgumentError("jacobian_age must be nonnegative"))
     target_iters = _continuation_target_iters(target_corrector_iters, jacobian_age)
@@ -1176,7 +1232,7 @@ function scale_counterflow_flame!(f::CounterflowDiffusionFlame; strain_factor=1.
     s, r = Float64(strain_factor), Float64(pressure_factor)
     all(x -> isfinite(x) && x > 0, (s, r)) ||
         throw(ArgumentError("strain and pressure factors must be positive and finite"))
-    isnothing(f.control_points) && size(f.state, 1) == f.gas.n_species + 4 ||
+    !_has_control(f) && size(f.state, 1) == f.gas.n_species + 4 ||
         throw(ArgumentError("similarity scaling requires an uncontrolled diffusion flame"))
     _invalidate_counterflow_jacobian!(f)
     flux_factor = sqrt(s) * r^(5/4)
@@ -1192,4 +1248,5 @@ function scale_counterflow_flame!(f::CounterflowDiffusionFlame; strain_factor=1.
 end
 
 export scale_counterflow_flame!
+export extinction_strain_rates
 export continuation_stats, two_point_stats, CounterflowContinuationPoint, TwoPointControlPoint, pseudo_arclength!, two_point_control!, save_continuation_checkpoint, restore_continuation_checkpoint!

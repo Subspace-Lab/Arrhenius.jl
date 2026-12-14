@@ -171,6 +171,7 @@ function save_flame(path::AbstractString, f::CounterflowDiffusionFlame; overwrit
             density(f), heat_release_rate(f), transpose(fractions))
         _write_flame_csv(path, columns, data)
     elseif extension == ".npz"
+        _has_one_point_control(f) && throw(ArgumentError("disable one-point control before saving a counterflow snapshot"))
         arrays = Dict{String,Any}(
             "format_utf8"=>_flame_utf8("arrhenius-counterflow-diffusion-flame-v1"),
             "mechanism_signature_utf8"=>_flame_utf8(_flame_mechanism_signature(f.gas)),
@@ -300,6 +301,7 @@ function _restore_flame_snapshot!(f::CounterflowDiffusionFlame, path::AbstractSt
     f.fuel_Y, f.oxidizer_Y = a["fuel_Y"], a["oxidizer_Y"]
 
     f.control_points = nothing
+    f.one_point_control = nothing
     if controlled
         ctrl = a["two_point_control"]
         size(ctrl) == (4,) && z[1]<ctrl[1]<ctrl[3]<z[end] && ctrl[1] in z && ctrl[3] in z &&
