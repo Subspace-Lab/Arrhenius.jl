@@ -954,6 +954,12 @@ function _continuation_stop(point, min_temperature, parameter_bounds)
     return :steps
 end
 
+_continuation_target_iters(target_corrector_iters, jacobian_age) =
+    isnothing(target_corrector_iters) ? (jacobian_age == 0 ? 5 : 8) : target_corrector_iters
+
+_continuation_step_size(step, mind, maxd, target, nit) =
+    clamp(step * clamp(sqrt(target / nit), 0.7, 1.25), mind, maxd)
+
 """
     pseudo_arclength!(f; parameter, steps=40, ds=0.05, tolerance=1e-8, residual_norm=:auto, ...)
 
@@ -965,6 +971,12 @@ The state contribution to arclength is a weighted RMS over all grid unknowns.
 Component weights and the default parameter scale follow each accepted state.
 Supply `parameter_scale` to fix the parameter scale throughout a call.
 
+On a fresh trace `ds` defaults to `0.05`, with `min_ds=ds/16` and
+`max_ds=10ds`. Restart uses the saved next step and bounds unless overridden.
+The step controller targets eight corrector iterations with the default
+`jacobian_age=5`, or five with full Newton (`jacobian_age=0`). Pass
+`target_corrector_iters` to set the target explicitly.
+
 `:auto` accepts the raw infinity norm or a small row-scaled residual with a small
 Newton correction. `:inf` requires the raw norm, and `:scaled` requires the
 row-scaled norm in the corrector. All modes also enforce the hyperplane constraint.
@@ -972,7 +984,7 @@ Each point reports the raw infinity norm. Set `jacobian_age=0` for full Newton.
 """
 function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothing,min_ds=nothing,max_ds=nothing,
         tolerance=1e-8,residual_norm::Symbol=:auto,max_corrector_iters=18,parameter_scale=nothing,state_scale=nothing,analytic=true,direction=1,
-        jacobian_age::Int=5, target_corrector_iters::Int=5, stop_after_turning_points::Union{Nothing,Int}=nothing,
+        jacobian_age::Int=5, target_corrector_iters::Union{Nothing,Int}=nothing, stop_after_turning_points::Union{Nothing,Int}=nothing,
         steps_after_turning_point::Int=0, min_temperature::Union{Nothing,Real}=nothing,
         parameter_bounds::Union{Nothing,Tuple{Real,Real}}=nothing,
         refine_grid::Bool=false, ratio=4., slope=.1, curve=.2, prune=.05, max_points=1200,
@@ -981,7 +993,8 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
         throw(ArgumentError("pseudo-arclength is implemented for diffusion, opposed premixed, and twin premixed flames"))
     residual_norm in (:auto, :scaled, :inf) || throw(ArgumentError("residual_norm must be :auto, :scaled, or :inf"))
     jacobian_age >= 0 || throw(ArgumentError("jacobian_age must be nonnegative"))
-    target_corrector_iters >= 1 || throw(ArgumentError("target_corrector_iters must be positive"))
+    target_iters = _continuation_target_iters(target_corrector_iters, jacobian_age)
+    target_iters >= 1 || throw(ArgumentError("target_corrector_iters must be positive"))
     regrid_interval >= 1 || throw(ArgumentError("regrid_interval must be positive"))
     1 <= regrid_passes <= 4 || throw(ArgumentError("regrid_passes must be in 1:4"))
     if refine_grid
@@ -1016,7 +1029,7 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
     isfinite(ss) && ss>0 || throw(ArgumentError("state_scale must be positive and finite"))
     step=Float64(isnothing(ds) ? (isnothing(saved) ? .05 : saved.next_step) : ds)
     mind=Float64(isnothing(min_ds) ? (isnothing(saved) ? step/16 : saved.min_ds) : min_ds)
-    maxd=Float64(isnothing(max_ds) ? (isnothing(saved) ? 2step : saved.max_ds) : max_ds)
+    maxd=Float64(isnothing(max_ds) ? (isnothing(saved) ? 10step : saved.max_ds) : max_ds)
     isfinite(step) && 0<mind<=step<=maxd || throw(ArgumentError("require 0<min_ds<=ds<=max_ds"))
     weights = _continuation_weights!(Vector{Float64}(undef, size(u0,1)), u0, ss)
     w = _counterflow_workspace(f)
@@ -1099,7 +1112,7 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
             tu = du ./ nt
             tp = dp/nt
             arc += step
-            step = clamp(step*clamp(sqrt(target_corrector_iters/nit), 0.7, 1.25), mind, maxd)
+            step = _continuation_step_size(step, mind, maxd, target_iters, nit)
             _continuation_set_parameter!(f,parameter,p1,baseparam)
             b.state = copy(u1)
             next_accepted = stats.accepted_steps + 1

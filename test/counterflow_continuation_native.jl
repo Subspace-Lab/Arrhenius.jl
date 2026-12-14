@@ -26,6 +26,39 @@ end
         end
         initial=deepcopy(f)
         base=(f.fuel_mass_flux,f.oxidizer_mass_flux)
+        @testset "Chord-aware arclength step control" begin
+            @test Arrhenius._continuation_target_iters(nothing,0)==5
+            @test Arrhenius._continuation_target_iters(nothing,5)==8
+            @test Arrhenius._continuation_target_iters(3,5)==3
+            step_size=Arrhenius._continuation_step_size
+            @test step_size(1.,.1,2.,8,7) ≈ sqrt(8/7)
+            @test step_size(1.,.1,2.,5,7) ≈ sqrt(5/7)
+            @test step_size(1.,.1,2.,8,1)==1.25
+            @test step_size(1.,.1,2.,5,80)==.7
+            @test step_size(1.,.9,2.,5,7)==.9
+            @test step_size(1.,.1,1.05,8,7)==1.05
+
+            ds=.05
+            trace(;kwargs...)=pseudo_arclength!(deepcopy(initial);
+                parameter=:inlet_flux_scale,steps=10,ds,kwargs...)
+            chord=trace()
+            explicit_chord=trace(;target_corrector_iters=8)
+            conservative=trace(;target_corrector_iters=5)
+            full=trace(;jacobian_age=0)
+            explicit_full=trace(;jacobian_age=0,target_corrector_iters=5)
+            step_bits(points)=reinterpret(UInt64,[p.next_step for p in points])
+            @test first(chord).maximum_step ≈ 10ds
+            @test step_bits(chord)==step_bits(explicit_chord)
+            @test step_bits(full)==step_bits(explicit_full)
+            @test length(chord)==length(conservative)==11
+            @test any(2:length(chord)) do i
+                point=chord[i]
+                used_step=point.arclength-chord[i-1].arclength
+                point.minimum_step < point.next_step < point.maximum_step &&
+                    any(nit->isapprox(point.next_step/used_step,sqrt(8/nit);rtol=1e-12),6:8) &&
+                    point.next_step>conservative[i].next_step
+            end
+        end
         for jacobian_age in (0,5)
             f=deepcopy(initial)
             # Exercise the default as well as explicit full Newton.
