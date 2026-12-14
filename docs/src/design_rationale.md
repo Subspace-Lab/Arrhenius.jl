@@ -12,6 +12,14 @@ Cantera's Python sample adapts the decrement using the absolute change in peak t
 
 Arrhenius trades exact replication of the jump for robustness. Adaptive continuation rejects any rise in peak temperature once the previous strain is at most 98% of the running maximum. A jump can land at lower strain, and a reversal can begin with a rise below 1 K. The strain gate preserves temperature increases near the upper turning point. Use `reject_branch_reversal=false` for the tutorial policy. Scheduled replays bypass the guard. Each rejection counts toward `max_steps` and leaves its solve statistics available after rollback. A restart seeds the running maximum from its own initial strain.
 
+## One-point continuation
+
+One-point continuation puts a temperature pin in the pressure-curvature row and releases one inlet flux. In fixed-fuel mode the fuel inlet supplies the axial mass-flux boundary condition, and each continuity interval contributes to its right node. At the oxidizer inlet the solved axial flux also supplies the species flux. The three coupled modes introduce an algebraic auxiliary flux with a reservoir-density or user-prescribed flux ratio. All three keep the original nearest-neighbor stencil. This layout follows one-point flame control described by Nishioka, Law and Takeno and the CHEMKIN one-point extinction method. [Nishioka et al. (1996)](https://doi.org/10.1016/0010-2180(95)00132-8). [CHEMKIN theory](https://ansyshelp.ansys.com/public/Views/Secured/corp/v252/en/chemkin_th/chemkin_th.html).
+
+Cantera's weighted damped-correction criterion remains available via `cantera_compatible=true`. A steady one-point solution also certifies the raw residual below `1e-8` and the realized coupled inlet relation at `1e-12` relative to its ratio scale. The added checks trade Newton work for a tighter temperature pin and inlet coupling. When the normal iteration budget is unlimited, one-point steady Newton stops at 100 iterations. It also stops after eight fresh-Jacobian polishing iterations without material residual improvement. The continuation driver then restores the last accepted state and can reduce the temperature increment. [Cantera MultiNewton](https://github.com/Cantera/cantera/blob/25c1ab1c3/src/oneD/MultiNewton.cpp).
+
+Mesh adaptation keeps the control node and omits purely algebraic curvature and auxiliary flux rows from refinement indicators. In the twin symmetry case the plane energy row enforces zero temperature gradient, while the pressure-curvature row pins the temperature at the plane. Together those equations fix the final two nodal temperatures. For a smooth resolved extremum the plateau's local approximation error scales with the square of the last cell size.
+
 ## 1. Unknowns and scaling
 
 | Choice | Arrhenius.jl (mode) | Cantera | Other public codes | Why / source | Status | Test that pins it |

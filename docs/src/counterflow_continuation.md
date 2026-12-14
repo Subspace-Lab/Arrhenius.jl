@@ -17,6 +17,35 @@ The initial flame seeds the maximum strain. On an unstable-branch restart, the g
 
 `two_point_stats(flame)` returns a named tuple summarizing the most recent `two_point_control!` call on `flame`: `steps` (`accepted_steps + rejected_steps`), `accepted_steps`, `rejected_steps`, `branch_reversals`, `solver_failures`, `grid_changes` (accepted steps whose mesh differed from the previous accepted mesh), cumulative per-solve counters (`newton_calls`, `newton_iterations`, `jacobians`, `fd_jacobians`, `chem_jac_failures`, `residual_evals`, `time_steps`, `time_step_failures`, `steady_failures`), and `termination_reason`. Possible `termination_reason` values are `:not_run`, `:max_steps`, `:schedule_complete`, `:control_temperature_floor`, `:strain_rate_tol`, `:max_consecutive_errors`, `:interrupt`, and `:error`. Control-temperature floor exits and errors raised before `solve!` do not increment `steps` or `rejected_steps`. Invalid continuation arguments validated before stepping leave any previous trace stats unchanged, and a `deepcopy` of `flame` reports `:not_run`.
 
+## One-point flame control
+
+`one_point_control!` follows a converged diffusion, opposed premixed or twin premixed flame by changing one temperature constraint. The default direction lowers the control temperature. Use `direction=1` to raise it from a middle-branch seed. For interior control, the driver selects the grid point nearest the temperature crossing from the chosen inlet. An explicit `control_temperature` selects the first crossing. Otherwise, `control_fraction` sets the crossing as a fraction of the temperature rise from the inlet to the peak.
+
+| Inlet mode | Constraint |
+|---|---|
+| `mode=:fixed_fuel` | Hold the fuel mass flux and solve for the oxidizer flux. Defaults to `side=:oxidizer`. |
+| `mode=:fixed_oxidizer` | Hold the oxidizer mass flux and solve for the fuel flux. Defaults to `side=:fuel`. |
+| `mode=:equal_velocity` | Couple the inlet mass fluxes to yield equal reservoir velocities. |
+| `mode=:equal_momentum` | Couple the inlet mass fluxes to yield equal reservoir momentum fluxes. This is the opposed-inlet default. |
+| `mode=:fixed_ratio` | Use `flux_ratio` for the oxidizer-to-fuel mass flux ratio. The current ratio is the default. |
+
+The keyword `ratio` controls grid refinement. Each accepted point keeps its own grid and state. A trace of 100 solutions on 1,200-node GRI-Mech 3.0 grids uses about 54 MiB for those arrays. `one_point_stats(flame)` reports accepted and rejected solves, grid changes, cumulative solver counters and the termination reason. `solver_stats(flame)` reports the most recent individual solve. On a retriable solve failure, the driver restores the last accepted flame and reduces the decrement. Grid-size errors, invalid arguments and interrupt exceptions propagate after restoration.
+
+### Two-point handoff and twin symmetry
+
+Pass a converged diffusion flame with active two-point control directly to the one-point driver. It releases the second control and starts from the accepted solution without taking an uncontrolled Newton step. With no explicit crossing options, the selected two-point node supplies the initial crossing fraction. For a middle-branch state, a typical upward trace is
+
+```julia
+back = one_point_control!(flame; mode=:fixed_ratio, direction=1,
+    initial_temperature_decrement=5., max_steps=25, refine_grid=true)
+```
+
+A twin flame holds zero oxidizer mass flux with `mode=:fixed_oxidizer`. Use `side=:fuel` for an interior pin or `side=:symmetry` to pin the endpoint temperature. At the plane, the existing zero-gradient energy equation also sets the penultimate node to the pin. The error introduced by representing the resolved symmetry extremum with this two-node plateau depends on the last cell size. On radiating twin flames the peak can sit upstream, so the recorded `control_temperature` and `max_temperature` describe distinct values. The trace records the first fuel mass flux change in `one_point_stats(flame).initial_fuel_flux_change` for checking its initial direction.
+
+For a single correction, use `set_one_point_control!`, followed by `solve!`. With `side=:symmetry`, omitting `temperature` and leaving `decrement=0` pins the current plane temperature. Use a positive initial decrement to start a continuation. Call `disable_one_point_control!` to restore prescribed inlet boundary conditions before similarity scaling, pseudo-arclength continuation or writing an NPZ restart. Diffusion flame CSV profile output is available while control is active.
+
+`extinction_strain_rates(flame)` returns the maximum absolute axial velocity gradient, its fuel- and oxidizer-side maxima, the global inlet strain and the characteristic premixed preheat strain. A twin reports the same maximum on both sides and computes global strain from twice the inlet speed divided by the half-width. The characteristic rate is `nothing` for diffusion and `NaN` when a premixed preheat interval is unresolved. Run `julia --project=. example/flames/chemkin_flame_extinction.jl all` for methane/air opposed by nitrogen, twin interior and symmetry controls, and diffusion handoff and equal-momentum traces.
+
 ## Strain, extinction and restart
 
 `strain_rate(flame)` gives the maximum absolute axial velocity gradient in s⁻¹. The `:mean` definition divides the inlet velocity drop by `z[end] - z[1]`, so shifting the grid origin preserves the result. The two potential-flow definitions, `:potential_flow_fuel` and `:potential_flow_oxidizer`, use the pressure curvature at the fuel inlet and density at the named inlet. They raise `DomainError` for positive curvature. Use `strain_rate(flame, :stoichiometric; fuel="H2")` for the absolute gradient at the stoichiometric surface. With O₂ as oxidizer, the molar ratio is `n_C + n_H/4 - n_O/2`, using the fuel's atom counts for elements present in the mechanism. Absent elements contribute zero, which gives Cantera's formula for any oxygen-containing gas. With another oxidizer, specify the oxidizer species and its molar stoichiometric ratio to the fuel.
@@ -28,7 +57,7 @@ save_flame("branch.npz", flame; overwrite=true)
 restore_flame!(flame, "branch.npz")
 ```
 
-NPZ preserves the native state, grid, inlet conditions, transport settings, and any active control coordinates and temperatures. Continue a restored controlled flame with `solve!` after selecting the next targets. For profile output, `save_flame("branch.csv", flame; basis=:mole)` writes mole fractions, density and heat release alongside the flow variables.
+NPZ preserves the native state, grid, inlet conditions, transport settings, and active two-point control coordinates and temperatures. Continue a restored two-point flame with `solve!` after selecting the next targets. For profile output, `save_flame("branch.csv", flame; basis=:mole)` writes mole fractions, density and heat release alongside the flow variables.
 
 For a fixed-grid H₂/O₂ trace, run `example/flames/counterflow_two_point_control.jl`. The runnable examples `example/flames/diffusion_flame_extinction.jl` and `example/flames/diffusion_flame_batch.jl` take a mechanism path. Both reproduce the inlet conditions and similarity scaling in the Cantera H₂/O₂ examples. The extinction sweep warns when a hot iterate fails to converge and uses it to initialize the next strain step. It reports diagnostics from the last converged burning solution. From the repository root, pass `test/data/cantera_flux_gradient_mass/h2o2.yaml` for the stock mechanism and its transport sidecar. [Fiala and Sattelmayer (2014)](https://doi.org/10.1155/2014/484372).
 

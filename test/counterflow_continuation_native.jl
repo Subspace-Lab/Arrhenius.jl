@@ -174,6 +174,86 @@ end
     end
 end
 
+@testset "One-point continuation, handoff and rollback" begin
+    gas = CreateSolution(joinpath(@__DIR__,"..","mechanism","h2o2.yaml"))
+    f = CounterflowDiffusionFlame(gas;fuel="H2:1",oxidizer="O2:1",
+        mdot_fuel=.5,mdot_oxidizer=3.,T_oxidizer=500.,grid=range(0.,.018;length=12))
+    solve!(f;refine_grid=false)
+    @test one_point_stats(f).termination_reason === :not_run
+    two = only(two_point_control!(f;max_steps=1,temperature_decrement_schedule=[.5]))
+    @test f.converged && f.control_points == two.control_points
+    initial_z = two.control_points[1]
+    seed = deepcopy(f)
+    point = only(one_point_control!(f;mode=:fixed_ratio,direction=1,max_steps=1,
+        temperature_decrement_schedule=[.25],max_time_steps=0))
+    @test f.converged && isnothing(f.control_points)
+    @test point isa OnePointControlPoint && point.step == 1
+    @test point.control_z == initial_z
+    @test point.control_temperature ≈ temperature(seed)[two.left_control_index]+.25 atol=1e-10
+    @test point.grid == f.grid && point.grid !== f.grid
+    @test point.state == f.state && point.state !== f.state
+    @test one_point_stats(f).accepted_steps == 1
+    @test one_point_stats(f).termination_reason === :schedule_complete
+    @test one_point_stats(deepcopy(f)).termination_reason === :not_run
+    @test solver_options(f).auto === false
+
+    snapshot(x) = (;state=copy(x.state),grid=copy(x.grid),x.one_point_control,x.control_points,
+        x.fuel_mass_flux,x.oxidizer_mass_flux,x.converged)
+    before = snapshot(f)
+    stats = one_point_stats(f)
+    @test_throws ArgumentError one_point_control!(f;direction=0)
+    @test one_point_stats(f) == stats
+    @test_throws ErrorException one_point_control!(f;max_steps=1,max_points=5)
+    @test isequal(snapshot(f),before)
+    @test one_point_stats(f).termination_reason === :error
+
+    marker = ErrorException("native counterflow continuation solver did not converge")
+    caught = try
+        one_point_control!(f;max_steps=2,interrupt=_ -> throw(marker))
+        nothing
+    catch err
+        err
+    end
+    @test caught === marker
+    @test one_point_stats(f).termination_reason === :interrupt
+    @test one_point_stats(f).rejected_steps == 1
+    @test isequal(snapshot(f),before)
+    @test Arrhenius._is_recoverable_one_point_error(marker)
+    @test Arrhenius._is_recoverable_one_point_error(LinearAlgebra.LAPACKException(1))
+    @test !Arrhenius._is_recoverable_one_point_error(LinearAlgebra.LAPACKException(-1))
+    @test !Arrhenius._is_recoverable_one_point_error(ErrorException("axisymmetric refinement exceeds max_points=5"))
+    @test !Arrhenius._is_recoverable_one_point_error(ArgumentError("invalid grid"))
+    @test !Arrhenius._is_recoverable_one_point_error(InterruptException())
+
+    reactants = "H2:1,O2:1,AR:5"
+    twin = CounterflowTwinPremixedFlame(gas;reactants,mdot=.2,width=.02,
+        grid=range(0.,.02;length=12))
+    solve!(twin;refine_grid=false,auto=false)
+    initial_mdot = twin.fuel_mass_flux
+    p = only(one_point_control!(twin;side=:symmetry,max_steps=1,
+        temperature_decrement_schedule=[.5]))
+    @test p.control_z == last(p.grid)
+    @test p.control_temperature ≈ 1000*p.state[1,end-1] atol=1e-10
+    @test one_point_stats(twin) == one_point_stats(twin.flow)
+    @test one_point_stats(twin).initial_fuel_flux_change == p.fuel_mass_flux-initial_mdot
+    before_twin = snapshot(twin)
+    lapack_marker = LinearAlgebra.LAPACKException(1)
+    caught = try
+        one_point_control!(twin;max_steps=2,interrupt=_ -> throw(lapack_marker))
+        nothing
+    catch err
+        err
+    end
+    @test caught === lapack_marker
+    @test one_point_stats(twin).termination_reason === :interrupt
+    @test isequal(snapshot(twin),before_twin)
+    for unsupported in (ImpingingJet(gas;reactants,mdot=.2,width=.02), _one_point_test_catalytic_jet(gas))
+        before_unsupported = snapshot(unsupported)
+        @test_throws ArgumentError one_point_control!(unsupported)
+        @test isequal(snapshot(unsupported),before_unsupported)
+    end
+end
+
 @testset "Continuation grid interpolation" begin
     z = [0., 2., 5., 8.]
     u = [z'; (3 .* z .- 1)']

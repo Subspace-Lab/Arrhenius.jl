@@ -1247,6 +1247,287 @@ function scale_counterflow_flame!(f::CounterflowDiffusionFlame; strain_factor=1.
     return f
 end
 
+const _OnePointFlame = Union{CounterflowDiffusionFlame,CounterflowPremixedFlame,CounterflowTwinPremixedFlame}
+
+"""
+An accepted one-point continuation solution. Each point owns its grid and state,
+using about `8 * length(grid) * (size(state, 1) + 1)` bytes for those arrays.
+On a 1,200-node GRI-Mech 3.0 grid, 100 points with coupled inlet fluxes use about
+54 MiB for these arrays.
+"""
+struct OnePointControlPoint
+    step::Int
+    control_z::Float64
+    control_temperature::Float64
+    max_temperature::Float64
+    fuel_mass_flux::Float64
+    oxidizer_mass_flux::Float64
+    max_strain_rate::Float64
+    fuel_max_strain_rate::Float64
+    oxidizer_max_strain_rate::Float64
+    global_strain_rate::Float64
+    characteristic_strain_rate::Union{Nothing,Float64}
+    grid::Vector{Float64}
+    state::Matrix{Float64}
+end
+
+Base.@kwdef mutable struct _OnePointStats
+    accepted_steps::Int = 0
+    rejected_steps::Int = 0
+    solver_failures::Int = 0
+    grid_changes::Int = 0
+    initial_fuel_flux_change::Union{Nothing,Float64} = nothing
+    work::CounterflowStats = CounterflowStats()
+    termination_reason::Symbol = :not_run
+end
+
+const _ONE_POINT_STATS = WeakKeyDict{CounterflowDiffusionFlame,_OnePointStats}()
+const _ONE_POINT_STATS_LOCK = ReentrantLock()
+const _ONE_POINT_COUNTERS = (:newton_calls,:newton_iterations,:jacobians,:fd_jacobians,
+    :chem_jac_failures,:residual_evals,:time_steps,:time_step_failures,:steady_failures,
+    :regrids,:recoveries)
+
+"""
+    one_point_stats(f)
+
+Return the most recent one-point trace's accepted and rejected solve counts,
+cumulative solver counters and grids, first fuel mass flux change, and
+termination reason. As with two_point_stats, invalid arguments checked before
+stepping preserve the previous trace. A solve that throws after resetting its
+per-solve counters contributes the work recorded up to that error. Use
+solver_stats(f) for the most recent individual solve.
+"""
+function one_point_stats(f::_OnePointFlame)
+    s = lock(_ONE_POINT_STATS_LOCK) do
+        get(_ONE_POINT_STATS,_continuation_base(f),_OnePointStats())
+    end
+    work = (; (k=>getfield(s.work,k) for k in _ONE_POINT_COUNTERS)...)
+    return (;steps=s.accepted_steps+s.rejected_steps,s.accepted_steps,s.rejected_steps,
+        s.solver_failures,s.grid_changes,s.initial_fuel_flux_change,work...,
+        grids=copy(s.work.grids),s.termination_reason)
+end
+
+function _accumulate_one_point_solver_stats!(total, current)
+    for k in _ONE_POINT_COUNTERS
+        setfield!(total,k,getfield(total,k)+getfield(current,k))
+    end
+    append!(total.grids,current.grids)
+    return nothing
+end
+
+function _converged_control_seed(f)
+    f.converged && return true
+    _has_control(f) && return false
+    # Certify a state whose control was already disabled without stepping off
+    # the middle branch by calling the uncontrolled solver.
+    return norm(counterflow_residual!(similar(f.state),f),Inf) < 1e-8
+end
+
+function _restore_control!(f, saved)
+    f.grid, f.state, f.anchor = saved.grid, saved.state, saved.anchor
+    f.control_points, f.one_point_control = saved.two, saved.one
+    f.fuel_mass_flux, f.oxidizer_mass_flux = saved.mf, saved.mo
+    f.converged = saved.converged
+    _invalidate_counterflow_jacobian!(_continuation_base(f))
+    return nothing
+end
+
+function _is_recoverable_one_point_error(err)
+    _flame_recoverable_factorization_error(err) && return true
+    err isa ErrorException || return false
+    return err.msg in ("native counterflow continuation solver did not converge",
+        "counterflow refinement did not finish","premixed counterflow solver did not converge",
+        "premixed counterflow refinement did not finish","native premixed counterflow solver failed",
+        "counterflow flame extinguished during refinement") ||
+        occursin(r"^(?:native counterflow solver|(?:native )?premixed counterflow(?: solver)?) failed on \d+ points$",err.msg)
+end
+
+# The premixed solver handles factorization errors internally. Preserve the
+# caller's interrupt even if it throws an exception of the same type.
+struct _OnePointInterrupt{E} <: Exception
+    error::E
+end
+
+"""
+    one_point_control!(f; mode, side, direction=-1, control_fraction, control_temperature, flux_ratio, ...)
+
+Continue a converged diffusion, opposed premixed, or twin flame by changing one
+temperature constraint. Direction -1 lowers the temperature and +1 raises it.
+The positive initial decrement and schedule entries are step magnitudes in
+kelvin. With active two-point control, the first step uses the relative
+temperature of the selected active node by default and releases the second
+constraint without an uncontrolled solve.
+
+An explicit control_temperature selects the initial crossing, or the initial
+plane temperature for a twin with side=:symmetry. Other crossing targets use
+control_fraction, measured from the selected inlet to the current peak. The
+default away from an active control is 0.95. Set flux_ratio with mode=:fixed_ratio
+to prescribe the oxidizer-to-fuel flux ratio. The keyword ratio controls grid
+refinement. Solves that fail to converge can retry with a smaller decrement.
+Grid limits, invalid arguments and interrupt exceptions propagate after rollback.
+"""
+function one_point_control!(f::_OnePointFlame; mode=nothing, side=nothing, direction= -1,
+        control_fraction=nothing, control_temperature=nothing, flux_ratio=nothing,
+        max_steps::Int=100, initial_temperature_decrement=5., max_temperature_decrement=20.,
+        target_delta_Tmax=10., strain_rate_tol=.1, temperature_decrement_schedule=nothing,
+        refine_grid::Bool=false, ratio=4., slope=.1, curve=.2, prune=.05, max_points=1200,
+        max_consecutive_errors::Int=3, max_time_steps=100, initial_time_step=1e-5,
+        interrupt=nothing, loglevel=0, newton_options=nothing, cantera_compatible::Bool=false)
+    direction in (-1,1) || throw(ArgumentError("direction must be -1 or +1"))
+    twin = f isa CounterflowTwinPremixedFlame
+    active = f.one_point_control
+    isnothing(mode) && (mode = !isnothing(active) ? active.mode : twin ? :fixed_oxidizer : :equal_momentum)
+    mode in (:fixed_fuel,:fixed_oxidizer,_coupled_flux_modes...) ||
+        throw(ArgumentError("unknown one-point control mode $mode"))
+    twin && mode !== :fixed_oxidizer && throw(ArgumentError("twin flames require :fixed_oxidizer control"))
+    isnothing(side) && (side = !isnothing(active) ? active.side : mode === :fixed_fuel ? :oxidizer : :fuel)
+    side in (twin ? (:fuel,:symmetry) : (:fuel,:oxidizer)) ||
+        throw(ArgumentError("invalid one-point control side $side for $(typeof(f))"))
+    isempty(f.fixed_temperature) || throw(ArgumentError("one-point control conflicts with fixed_temperature"))
+    max_steps >= 1 && max_consecutive_errors >= 1 ||
+        throw(ArgumentError("max_steps and max_consecutive_errors must be positive"))
+    all(x->isfinite(x) && x>0,(initial_temperature_decrement,max_temperature_decrement,
+        target_delta_Tmax,strain_rate_tol,initial_time_step)) && max_time_steps >= 0 ||
+        throw(ArgumentError("invalid one-point continuation schedule or time-step controls"))
+    _check_counterflow_refine_criteria(ratio,slope,curve,prune)
+    max_points >= 5 || throw(ArgumentError("max_points must be at least 5"))
+    schedule = isnothing(temperature_decrement_schedule) ? nothing : Float64.(temperature_decrement_schedule)
+    isnothing(schedule) || all(x->isfinite(x) && x>0,schedule) ||
+        throw(ArgumentError("temperature_decrement_schedule must contain positive finite values"))
+    inlet = side === :oxidizer ? f.oxidizer_temperature : f.fuel_temperature
+    isnothing(control_temperature) || (control_temperature isa Real &&
+        200 <= control_temperature <= 6000 && control_temperature > inlet) ||
+        throw(ArgumentError("control_temperature must exceed the selected inlet and lie in 200–6000 K"))
+    if mode === :fixed_ratio && isnothing(flux_ratio)
+        flux_ratio = !isnothing(active) && active.mode === mode ? active.ratio :
+            f.oxidizer_mass_flux/f.fuel_mass_flux
+    end
+    isnothing(flux_ratio) || (mode === :fixed_ratio && flux_ratio isa Real &&
+        isfinite(Float64(flux_ratio)) && Float64(flux_ratio)>0) ||
+        throw(ArgumentError("flux_ratio must be positive, finite and used with :fixed_ratio"))
+    if !isnothing(active)
+        _validate_one_point_grid(f)
+    end
+    _converged_control_seed(f) || throw(ArgumentError("one-point continuation requires a converged initial flame"))
+
+    b = _continuation_base(f)
+    Tmax_old = maximum(temperature(f))
+    crossing = control_temperature
+    fraction = isnothing(control_fraction) ? .95 : control_fraction
+    if side !== :symmetry && isnothing(crossing) && isnothing(control_fraction)
+        two = f.control_points
+        node = !isnothing(two) ? (side === :fuel ? two[1] : two[3]) :
+            !isnothing(active) && active.side === side ? active.z : nothing
+        if !isnothing(node)
+            jc = findfirst(==(node),f.grid)
+            isnothing(jc) && throw(ArgumentError("the previous control coordinate must lie on the grid"))
+            node_T = 1000*f.state[1,jc]
+            relative_T = (node_T-inlet)/(Tmax_old-inlet)
+            fraction = clamp(relative_T,.05,.99)
+            relative_T == fraction && (crossing = node_T)
+        end
+    end
+    fraction isa Real && isfinite(fraction) && 0 < fraction < 1 ||
+        throw(ArgumentError("control_fraction must lie in (0, 1)"))
+    in_interrupt = Ref(false)
+    function checked_interrupt(count)
+        in_interrupt[] = true
+        try
+            interrupt(count)
+        catch err
+            throw(_OnePointInterrupt(err))
+        end
+        in_interrupt[] = false
+        return nothing
+    end
+    solver_interrupt = isnothing(interrupt) ? nothing : checked_interrupt
+    points, stats = OnePointControlPoint[], _OnePointStats()
+    step = min(Float64(initial_temperature_decrement),Float64(max_temperature_decrement))
+    strain = amax = extinction_strain_rates(f).max_axial_strain_rate
+    errors = 0
+    reason = :error
+    try
+        for i in 1:max_steps
+            if !isnothing(schedule)
+                if i > length(schedule)
+                    reason = :schedule_complete
+                    return points
+                end
+                step = schedule[i]
+            end
+            target = isempty(points) ? crossing : nothing
+            if side !== :symmetry && isnothing(target)
+                target = inlet+fraction*(Tmax_old-inlet)
+            end
+            saved = (;grid=copy(f.grid),state=copy(f.state),f.anchor,two=f.control_points,
+                one=f.one_point_control,mf=f.fuel_mass_flux,mo=f.oxidizer_mass_flux,f.converged)
+            generation = _counterflow_solve_generation(b)
+            accumulated = false
+            try
+                _has_two_point_control(f) && disable_two_point_control!(f)
+                set_one_point_control!(f;temperature=target,mode,side,flux_ratio,decrement=-direction*step)
+                solve!(f;auto=false,refine_grid,ratio,slope,curve,prune,max_points,max_time_steps,
+                    initial_time_step,interrupt=solver_interrupt,loglevel,newton_options,cantera_compatible)
+                _accumulate_one_point_solver_stats!(stats.work,solver_stats(f))
+                accumulated = true
+                one = f.one_point_control
+                rates = extinction_strain_rates(f)
+                Tmax = maximum(temperature(f))
+                push!(points,OnePointControlPoint(i,one.z,one.T,Tmax,f.fuel_mass_flux,f.oxidizer_mass_flux,
+                    rates.max_axial_strain_rate,rates.fuel_max_strain_rate,rates.oxidizer_max_strain_rate,
+                    rates.global_strain_rate,rates.characteristic_strain_rate,copy(f.grid),copy(f.state)))
+                if stats.accepted_steps == 0
+                    stats.initial_fuel_flux_change = f.fuel_mass_flux-saved.mf
+                    side === :symmetry && loglevel>0 &&
+                        println("one-point symmetry first-step Δmdot=",stats.initial_fuel_flux_change," kg/(m² s)")
+                end
+                stats.accepted_steps += 1
+                stats.grid_changes += f.grid != saved.grid
+                errors = 0
+                strain = rates.max_axial_strain_rate
+                amax = max(amax,strain)
+                isnothing(schedule) && (step = _two_point_next_decrement(step,abs(Tmax-Tmax_old),
+                    target_delta_Tmax,max_temperature_decrement))
+                Tmax_old = Tmax
+                loglevel>0 && println("one-point step $i: Tcontrol=$(one.T) K Tmax=$Tmax K strain=$strain 1/s")
+            catch err
+                ran = _counterflow_solve_generation(b) != generation
+                ran && !accumulated && _accumulate_one_point_solver_stats!(stats.work,solver_stats(f))
+                ran && (stats.rejected_steps += 1)
+                _restore_control!(f,saved)
+                if in_interrupt[] || err isa InterruptException
+                    reason = :interrupt
+                    if err isa _OnePointInterrupt
+                        throw(err.error)
+                    end
+                    rethrow()
+                end
+                _is_recoverable_one_point_error(err) || rethrow()
+                stats.solver_failures += 1
+                action, step, errors = _two_point_failure_action(strain,amax,strain_rate_tol,
+                    !isnothing(schedule),step,errors,max_consecutive_errors)
+                action === :rethrow && rethrow()
+                loglevel>0 && println("one-point step $i failed: ",sprint(showerror,err))
+                if action === :stop || action === :exhausted
+                    reason = action === :stop ? :strain_rate_tol : :max_consecutive_errors
+                    return points
+                end
+            end
+        end
+        reason = !isnothing(schedule) && length(schedule)==max_steps ? :schedule_complete : :max_steps
+        return points
+    finally
+        stats.termination_reason = reason
+        lock(_ONE_POINT_STATS_LOCK) do
+            _ONE_POINT_STATS[b] = stats
+        end
+    end
+end
+
+one_point_control!(::AbstractPremixedCounterflow;kwargs...) =
+    throw(ArgumentError("one-point control requires opposed jets or a twin flame"))
+
 export scale_counterflow_flame!
 export extinction_strain_rates
+export OnePointControlPoint, one_point_control!, one_point_stats
 export continuation_stats, two_point_stats, CounterflowContinuationPoint, TwoPointControlPoint, pseudo_arclength!, two_point_control!, save_continuation_checkpoint, restore_continuation_checkpoint!
