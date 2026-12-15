@@ -1,5 +1,14 @@
 using Test, Arrhenius, LinearAlgebra
 
+@testset "One-point control bounds" begin
+    n = 10
+    low = -1e20/Arrhenius._counterflow_Vscale
+    bounds = Arrhenius._counterflow_control_bounds
+    @test bounds(low,n+2,n+5,n,true,true) === 0.
+    @test bounds(low,n+2,n+5,n,true,false) === low
+    @test bounds(low,n+2,n+4,n,true,false) === -1e-5/Arrhenius._counterflow_Vscale
+end
+
 struct CounterflowTestInterrupt <: Exception end
 
 # A linear residual gives Newton an exact step to the planted flow state.
@@ -26,6 +35,45 @@ end
         mdot_fuel=.5,mdot_oxidizer=3.,T_oxidizer=500.,grid=range(0.,.018;length=12))
     seed=deepcopy(initial)
     solve!(seed;refine_grid=false,max_time_steps=100)
+
+    @testset "One-point control Jacobian reuse" begin
+        f=deepcopy(seed)
+        opts=(;refine_grid=false,cantera_compatible=true,max_time_steps=0)
+        T=temperature(f)
+        jc=argmax(T)-1
+        flux_ratio=f.oxidizer_mass_flux/f.fuel_mass_flux
+        set_one_point_control!(f;temperature=T[jc],mode=:fixed_ratio,flux_ratio,decrement=.5)
+        solve!(f;opts...)
+        w=Arrhenius._counterflow_workspace(f)
+        @test w.jac_valid
+        pin=f.one_point_control
+        set_one_point_control!(f;temperature=temperature(f)[jc],mode=:fixed_ratio,flux_ratio,decrement=.005)
+        @test w.jac_valid
+        @test f.one_point_control == merge(pin,(T=f.one_point_control.T,))
+        @test f.one_point_control.T != pin.T
+        fresh=deepcopy(f)
+        solve!(f;opts...)
+        solve!(fresh;opts...)
+        @test solver_stats(f).jacobians < solver_stats(fresh).jacobians
+        @test norm(counterflow_residual!(similar(f.state),f),Inf) < 1e-8
+        @test Arrhenius._one_point_coupling_converged(f,f.state)
+
+        for (index,ratio) in ((jc-1,flux_ratio),(jc,nextfloat(flux_ratio)))
+            solve!(f;opts...)
+            @test w.jac_valid
+            saved=f.one_point_control
+            set_one_point_control!(f;temperature=temperature(f)[index],mode=:fixed_ratio,flux_ratio=ratio)
+            @test w.jac_valid
+            valid_at_entry=Ref(true)
+            interrupt=function (_)
+                valid_at_entry[]=w.jac_valid
+                throw(CounterflowTestInterrupt())
+            end
+            @test_throws CounterflowTestInterrupt solve!(f;opts...,interrupt)
+            @test !valid_at_entry[]
+            f.one_point_control=saved
+        end
+    end
 
     @testset "Adaptive branch reversal" begin
         reversal=Arrhenius._two_point_branch_reversal
