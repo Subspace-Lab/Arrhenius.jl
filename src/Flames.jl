@@ -372,12 +372,15 @@ struct FlameWorkspace{K}
 end
 function FlameWorkspace(f::AbstractPremixedFlame)
     n, N = f.gas.n_species, length(f.grid)
+    # Counterflow shares the property evaluator, but has its own Newton system.
+    rows, nodes = f isa _CounterflowPropertyAdapter ? (0, 0) : (n+2, N)
+    bandrows = iszero(rows) ? 0 : 6rows-2
     return FlameWorkspace(KineticsWorkspace(f.gas.reaction),TransportWorkspace(f.gas),Ref(_premixed_stats(f)),
         zeros(n,N),zeros(N),zeros(n,N),zeros(n,N),zeros(n,N),zeros(n),zeros(n,N-1),zeros(N-1),
         zeros(n,N-1),zeros(n),zeros(n,N+1),zeros(n),zeros(n),
-        zeros(6*(n+2)-2,(n+2)*N),zeros(n+2,N),zeros(n+2,N),zeros(N),_FlamePropertyNodes(Vector{Int}(undef,N),0),
+        zeros(bandrows,rows*nodes),zeros(rows,nodes),zeros(rows,nodes),zeros(N),_FlamePropertyNodes(Vector{Int}(undef,N),0),
         _FlamePropertyNodes(Vector{Int}(undef,N-1),0),_FlamePropertyNodes(Vector{Int}(undef,N),0),
-        zeros(n,N-1),Ref{Union{Nothing,_AutoSpeciesWorkspace}}(nothing),zeros((n+2)*N),
+        zeros(n,N-1),Ref{Union{Nothing,_AutoSpeciesWorkspace}}(nothing),zeros(rows*nodes),
         zeros(n,N),zeros(N),zeros(n,N),zeros(n,N),zeros(n,N),
         f.transport_model == :multicomponent ? MultiTransportWorkspace(f.multicomponent_data) : nothing,
         zeros(n,n,f.transport_model == :multicomponent ? N-1 : 0),zeros(n,N-1),
@@ -385,7 +388,7 @@ function FlameWorkspace(f::AbstractPremixedFlame)
             MixtureThermalDiffusionWorkspace(f.multicomponent_data) : nothing,
         [_KineticsTemperatureCache(f.gas.reaction) for _ in 1:N],
         _conservative_flame(f) ? ConservativeFlameWorkspace(n,N,f.gas) : nothing,Ref(false),
-        zeros(6*(n+2)-2,(n+2)*N),Ref(LinearAlgebra.BlasInt[]),Ref(100000),Ref(false),Ref(NaN),Ref(0),_flame_workspace_configuration(f))
+        zeros(bandrows,rows*nodes),Ref(LinearAlgebra.BlasInt[]),Ref(100000),Ref(false),Ref(NaN),Ref(0),_flame_workspace_configuration(f))
 end
 
 # A workspace contains mutable buffers and belongs to exactly one flame.

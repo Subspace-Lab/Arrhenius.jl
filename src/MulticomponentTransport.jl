@@ -512,3 +512,108 @@ function mixture_thermal_diffusion!(w::MixtureThermalDiffusionWorkspace,
 end
 
 export MixtureThermalDiffusionWorkspace, mixture_thermal_diffusion!
+
+# Evaluate H * Diagonal(v) * phi, the only nonlocal contraction in the
+# composition derivative of MixTransport Soret. A dense product would cost
+# O(n^3). Wilke's phi[i,m] is (1+t[i]/t[m])^2 * sqrt(M[m]/8/(M[i]+M[m])).
+# Group columns by the binary exponent of M[m]. Within an octave the Taylor
+# expansion of the last inverse square root has |(M[m]-c)/(M[i]+c)| <= 1/3.
+# Its 36-term truncation is below Float64 roundoff. The number of octaves and
+# number of contractions per octave are bounded independently of species count.
+function _soret_wilke_product!(out,H,v,w,mw)
+    n=length(mw)
+    groups=Dict{Int,Vector{Int}}()
+    for m in eachindex(mw)
+        push!(get!(Vector{Int},groups,exponent(mw[m])),m)
+    end
+    t=sqrt.(w.viscosity)./sqrt.(sqrt.(mw))
+    terms=zeros(n,3); moments=similar(terms)
+    for group in values(groups)
+        if length(group)<=108
+            for m in group
+                @views terms[:,1] .= v .* w.phi[:,m]
+                @views mul!(out[:,m],H,terms[:,1])
+            end
+            continue
+        end
+        lo,hi=extrema(m->mw[m],group)
+        center=(lo+hi)/2
+        # Scale the polynomial variable to [-1,1] to keep powers bounded.
+        halfwidth=(hi-lo)/2
+        ratio=halfwidth./(mw .+ center)
+        @views terms[:,1] .= v ./ sqrt.(mw .+ center)
+        @views terms[:,2] .= terms[:,1] .* t
+        @views terms[:,3] .= terms[:,2] .* t
+        for m in group
+            fill!(@view(out[:,m]),0.0)
+        end
+        for l in 0:(hi==lo ? 0 : 35)
+            mul!(moments,H,terms)
+            for m in group
+                scale=sqrt(mw[m]/8)*(iszero(l) ? 1.0 : ((mw[m]-center)/halfwidth)^l)
+                @inbounds for k in 1:n
+                    out[k,m]+=scale*(moments[k,1]+2moments[k,2]/t[m]+moments[k,3]/t[m]^2)
+                end
+            end
+            @. terms *= (-(2l+1)/(2l+2))*ratio
+        end
+    end
+    return out
+end
+
+# Differentiate the same pair kernel as mixture_thermal_diffusion!. With
+# symmetric pair weights H and zero diagonal the unscaled Soret numerator is
+# Y .* (H*a) - a .* (H*Y). Keep all dense scratch local to a single face.
+function _mixture_soret_derivatives!(out,H,product,w,data,P,T,X)
+    mixture_thermal_diffusion!(w,data,P,T,X)
+    mw=data.molecular_weights; n=length(mw); mass=dot(mw,X)
+    logT=log(T)
+    @inbounds for k in 1:n
+        H[k,k]=0.0
+        for j in k+1:n
+            cstar=_multi_poly(data.cstar_poly,k,j,logT-data.log_epsilon_ij_over_k[k,j])
+            H[k,j]=H[j,k]=(1.2cstar-1)*P/(w.binary[k,j]*(mw[k]+mw[j]))
+        end
+    end
+    # da[k]/dX[m] = own[k] * delta[k,m] - v[k] * phi[k,m].
+    own=zeros(n); v=zeros(n); inverse_diff=zeros(n)
+    @inbounds for k in 1:n
+        s=0.0
+        for j in 1:n
+            j==k && continue
+            s+=w.X[j]*w.phi[k,j]
+            inverse_diff[k]+=w.X[j]/w.binary[j,k]
+        end
+        denom=w.X[k]+1.065s
+        v[k]=1.065w.a[k]/denom
+        if w.Y[k]>=1e-20 || iszero(X[k])
+            own[k]=((15/4)*w.viscosity[k]/mw[k]-w.a[k])/denom+v[k]*w.phi[k,k]
+        end
+    end
+    _soret_wilke_product!(product,H,v,w,mw)
+    Ha=H*w.a; HY=H*w.Y
+    b=w.Y.*Ha.-w.a.*HY
+    total=sum(k->b[k]*w.diffusion[k]*mw[k]*mass,1:n)
+    @inbounds for m in 1:n
+        column_sum=0.0
+        active=X[m]>=1e-20 || iszero(X[m])
+        for k in 1:n
+            same=k==m
+            dY=mw[m]/mass*(same-w.Y[k])
+            da=active ? (same ? own[k] : 0.0)-v[k]*w.phi[k,m] : 0.0
+            Hda=active ? H[k,m]*own[m]-product[k,m] : 0.0
+            db=dY*Ha[k]+w.Y[k]*Hda-
+                da*HY[k]-w.a[k]*mw[m]/mass*(H[k,m]-HY[k])
+            s=inverse_diff[k]; D=w.diffusion[k]
+            dD=((w.X[k]*mw[k]*mw[m]/mass^2-(same && active ? mw[k]/mass : 0.0))/P-
+                (!same && active ? D/w.binary[m,k] : 0.0))/s
+            raw=mw[k]*(mass*(D*db+b[k]*dD)+b[k]*D*mw[m])
+            column_sum+=raw
+            out[k,m]=raw-dY*total
+        end
+        for k in 1:n
+            out[k,m]-=w.Y[k]*column_sum
+        end
+    end
+    return out
+end

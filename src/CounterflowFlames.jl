@@ -508,10 +508,156 @@ _CounterflowScratch(u) = _CounterflowScratch(similar(u),similar(u),similar(u),
     Vector{Float64}(undef,length(u)),Vector{Float64}(undef,length(u)),
     Vector{Float64}(undef,length(u)),similar(u),similar(u),similar(u))
 
-mutable struct CounterflowWorkspace{F}
+# Unmodified stencil blocks are also the operator for residual certification.
+# Only the diagonal Schur complements need a second copy for the factorization.
+struct _CounterflowBlocks
+    L::Vector{Matrix{Float64}}
+    D::Vector{Matrix{Float64}}
+    U::Vector{Matrix{Float64}}
+    factors::Vector{Matrix{Float64}}
+    pivots::Vector{Vector{LinearAlgebra.BlasInt}}
+    scratch::Matrix{Float64}
+end
+
+function _resize_blocks!(a::_CounterflowBlocks, N)
+    B = size(a.scratch,1)
+    for (blocks,len) in ((a.L,N-1), (a.D,N), (a.U,N-1), (a.factors,N))
+        old = length(blocks)
+        resize!(blocks,len)
+        for j in old+1:len
+            blocks[j] = zeros(B,B)
+        end
+    end
+    resize!(a.pivots,N)
+    return a
+end
+
+function _CounterflowBlocks(B,N)
+    a = _CounterflowBlocks(Matrix{Float64}[], Matrix{Float64}[], Matrix{Float64}[],
+        Matrix{Float64}[], Vector{LinearAlgebra.BlasInt}[], zeros(B,B))
+    return _resize_blocks!(a,N)
+end
+
+function Base.fill!(a::_CounterflowBlocks, value)
+    for blocks in (a.L,a.D,a.U), block in blocks
+        fill!(block,value)
+    end
+    return a
+end
+
+# The colored assembly uses LAPACK band slots. Map those directly to the three
+# node blocks; entries outside the stencil are implicit zeros in row scaling.
+@inline function _counterflow_block_slot(a, slot, col)
+    B = size(a.scratch,1)
+    row = col + slot - (4B-1)
+    j, l = fldmod1(col,B)
+    i, k = fldmod1(row,B)
+    block = i == j ? a.D[j] : i == j+1 ? a.L[j] : i == j-1 ? a.U[i] : nothing
+    return block,k,l
+end
+
+@inline function Base.setindex!(a::_CounterflowBlocks, value, slot::Int, col::Int)
+    block,k,l = _counterflow_block_slot(a,slot,col)
+    block[k,l] = value
+end
+
+@inline function Base.getindex(a::_CounterflowBlocks, slot::Int, col::Int)
+    block,k,l = _counterflow_block_slot(a,slot,col)
+    return isnothing(block) ? 0.0 : block[k,l]
+end
+
+@inline function _flame_band_add!(a::_CounterflowBlocks,B,j,k,jj,kk,value)
+    block = j == jj ? a.D[j] : j == jj+1 ? a.L[jj] : a.U[j]
+    @inbounds block[k,kk] += value
+end
+
+function _factor_blocks!(a, shift=0.)
+    # Eliminate from the oxidizer end. At the fuel inlet both flux conditions
+    # constrain mass flow and the local pressure-curvature column is zero.
+    N = length(a.D)
+    for j in N:-1:1
+        S = copyto!(a.factors[j],a.D[j])
+        if !iszero(shift)
+            for k in axes(S,1)
+                S[k,k] += shift
+            end
+        end
+        if j < N
+            copyto!(a.scratch,a.L[j])
+            LAPACK.getrs!('N',a.factors[j+1],a.pivots[j+1],a.scratch)
+            mul!(S,a.U[j],a.scratch,-1.,1.)
+        end
+        _, piv, info = LAPACK.getrf!(S)
+        iszero(info) || throw(SingularException(info))
+        a.pivots[j] = piv
+    end
+    return a
+end
+
+function _solve_blocks!(a,trans,v)
+    trans in ('N','T') || throw(ArgumentError("expected 'N' or 'T'"))
+    B,N = size(a.scratch,1),length(a.D)
+    x = reshape(v,B,N)
+    tmp = view(a.scratch,:,1)
+    @views for j in N-1:-1:1
+        upper = trans == 'N' ? a.U[j] : transpose(a.L[j])
+        copyto!(tmp,x[:,j+1])
+        LAPACK.getrs!(trans,a.factors[j+1],a.pivots[j+1],tmp)
+        mul!(x[:,j],upper,tmp,-1.,1.)
+    end
+    @views for j in 1:N
+        if j > 1
+            lower = trans == 'N' ? a.L[j-1] : transpose(a.U[j-1])
+            mul!(x[:,j],lower,x[:,j-1],-1.,1.)
+        end
+        LAPACK.getrs!(trans,a.factors[j],a.pivots[j],x[:,j])
+    end
+    return v
+end
+
+# Accumulate b - A*x using an error-free product and compensated addition.
+# An ordinary Float64 matvec loses the rounding error that refinement needs
+# to resolve in the strongly scaled counterflow equations.
+function _subtract_block_product!(hi,lo,block,x)
+    @inbounds for col in eachindex(x)
+        xc = x[col]
+        iszero(xc) && continue
+        for row in eachindex(hi)
+            a = -block[row,col]
+            p = a*xc
+            old = hi[row]
+            s = old+p
+            add_error = abs(old)>=abs(p) ? (old-s)+p : (p-s)+old
+            lo[row] += fma(a,xc,-p) + add_error
+            hi[row] = s
+        end
+    end
+end
+
+function _product_blocks!(y,a,trans,x)
+    trans in ('N','T') || throw(ArgumentError("expected 'N' or 'T'"))
+    B,N = size(a.scratch,1),length(a.D)
+    X,Y = reshape(x,B,N),reshape(y,B,N)
+    @views for j in 1:N
+        diag = trans == 'N' ? a.D[j] : transpose(a.D[j])
+        mul!(Y[:,j],diag,X[:,j])
+        if j > 1
+            lower = trans == 'N' ? a.L[j-1] : transpose(a.U[j-1])
+            mul!(Y[:,j],lower,X[:,j-1],1.,1.)
+        end
+        if j < N
+            upper = trans == 'N' ? a.U[j] : transpose(a.L[j])
+            mul!(Y[:,j],upper,X[:,j+1],1.,1.)
+        end
+    end
+    return y
+end
+
+mutable struct CounterflowWorkspace{F,S}
     properties::F
     viscosity::Vector{Float64}
     band::Matrix{Float64}
+    blocks::S
     perturbed::Matrix{Float64}
     residual_perturbed::Matrix{Float64}
     steps::Vector{Float64}
@@ -534,19 +680,89 @@ mutable struct CounterflowWorkspace{F}
     scratch::_CounterflowScratch
     jac_fingerprint::Union{Nothing,UInt}
 end
+const _BlockCounterflowWorkspace = CounterflowWorkspace{F,_CounterflowBlocks} where F
 _counterflow_property_adapter(f) = _CounterflowPropertyAdapter(f.gas,f.grid,f.transport_model,
     f.multicomponent_data,f.soret_enabled,f.flux_gradient_basis)
-function CounterflowWorkspace(f::CounterflowDiffusionFlame)
+function _check_counterflow_linear_solver(linear_solver)
+    linear_solver in (:banded,:block_tridiagonal) ||
+        throw(ArgumentError("linear_solver must be :banded or :block_tridiagonal"))
+end
+
+function CounterflowWorkspace(f::CounterflowDiffusionFlame; linear_solver::Symbol=:banded)
+    _check_counterflow_linear_solver(linear_solver)
+    blocks = linear_solver === :block_tridiagonal ? _CounterflowBlocks(size(f.state)...) : nothing
+    return _counterflow_workspace_with_blocks(f,blocks)
+end
+
+function _counterflow_workspace_with_blocks(f,blocks)
     adapter=_counterflow_property_adapter(f)
     B,N=size(f.state)
     n=f.gas.n_species
-    return CounterflowWorkspace(FlameWorkspace(adapter),zeros(N-1),zeros(6B-2,B*N),
+    bandsize = isnothing(blocks) ? (6B-2,B*N) : (0,0)
+    return CounterflowWorkspace(FlameWorkspace(adapter),zeros(N-1),zeros(bandsize),blocks,
         zeros(B,N),zeros(B,N),zeros(N),zeros(N),zeros(N),zeros(N),zeros(N),
         _ConservativeFlameDerivatives(f.gas,N),zeros(n,n+1),
-        zeros(6B-2,B*N),LinearAlgebra.BlasInt[],0,Inf,false,0,
+        zeros(bandsize),LinearAlgebra.BlasInt[],0,Inf,false,0,
         argmax(@view f.state[2:n+1,1]),argmax(@view f.state[2:n+1,N]),
         _CounterflowScratch(f.state),nothing)
 end
+
+_counterflow_assembly(w) = w.band
+_counterflow_assembly(w::_BlockCounterflowWorkspace) = w.blocks
+_counterflow_raw(w) = w.jacobian
+_counterflow_raw(w::_BlockCounterflowWorkspace) = w.blocks
+
+_save_counterflow_matrix!(w) = copyto!(w.jacobian,w.band)
+_restore_counterflow_matrix!(w) = copyto!(w.band,w.jacobian)
+_save_counterflow_matrix!(w::_BlockCounterflowWorkspace) = w.blocks
+_restore_counterflow_matrix!(w::_BlockCounterflowWorkspace) = w.blocks
+
+function _factor_counterflow_matrix!(w,bw,n)
+    _,w.pivots = LAPACK.gbtrf!(bw,bw,n,w.band)
+end
+_factor_counterflow_matrix!(w::_BlockCounterflowWorkspace,bw,n) = _factor_blocks!(w.blocks)
+
+function _counterflow_backsolve!(w,piv,trans,v)
+    bw = (size(w.band,1)-1) ÷ 3
+    return LAPACK.gbtrs!(trans,bw,bw,length(v),w.band,piv,v)
+end
+_counterflow_backsolve!(w::_BlockCounterflowWorkspace,piv,trans,v) =
+    _solve_blocks!(w.blocks,trans,v)
+
+_counterflow_newton_backsolve!(w,v) = _counterflow_backsolve!(w,w.pivots,'N',v)
+
+function _counterflow_newton_backsolve!(w::_BlockCounterflowWorkspace,v)
+    # One refinement step for the Newton correction. The probing buffers are
+    # free after assembly and the next assembly initializes them again.
+    hi,lo = w.perturbed,w.residual_perturbed
+    copyto!(vec(hi),v)
+    fill!(lo,0.)
+    a = w.blocks
+    _solve_blocks!(a,'N',v)
+    X = reshape(v,size(hi))
+    @views for j in axes(X,2)
+        j>1 && _subtract_block_product!(hi[:,j],lo[:,j],a.L[j-1],X[:,j-1])
+        _subtract_block_product!(hi[:,j],lo[:,j],a.D[j],X[:,j])
+        j<size(X,2) && _subtract_block_product!(hi[:,j],lo[:,j],a.U[j],X[:,j+1])
+    end
+    hi .+= lo
+    correction = _solve_blocks!(a,'N',vec(hi))
+    v .+= correction
+    return v
+end
+
+function _counterflow_product!(y,w,trans,x)
+    bw = (size(w.jacobian,1)-1) ÷ 3
+    trans == 'N' && return _banded_matvec!(y,w.jacobian,bw,bw,x)
+    trans == 'T' || throw(ArgumentError("expected 'N' or 'T'"))
+    fill!(y,0)
+    for j in eachindex(y), i in max(1,j-bw):min(length(x),j+bw)
+        y[j] += w.jacobian[2bw+1+i-j,j]*x[i]
+    end
+    return y
+end
+_counterflow_product!(y,w::_BlockCounterflowWorkspace,trans,x) =
+    _product_blocks!(y,w.blocks,trans,x)
 
 # The lock protects lookup, recency and eviction. Each flame has one active solve
 # at a time. Neither its workspace nor the recency list holds the flame alive.
@@ -554,6 +770,21 @@ const _COUNTERFLOW_WORKSPACE_CACHE_LIMIT=8
 const _COUNTERFLOW_WORKSPACE_RECENCY=WeakRef[]
 const _COUNTERFLOW_WORKSPACES=WeakKeyDict{CounterflowDiffusionFlame,CounterflowWorkspace}()
 const _COUNTERFLOW_WORKSPACES_LOCK=ReentrantLock()
+
+# Switching a baseline solve to compact storage retires this flame's old
+# banded cache before allocating blocks. Private workspace constructors never
+# consult or modify the cache (in particular for a sensitivity evaluation).
+function _release_counterflow_workspace!(f)
+    released = lock(_COUNTERFLOW_WORKSPACES_LOCK) do
+        haskey(_COUNTERFLOW_WORKSPACES,f) || return false
+        delete!(_COUNTERFLOW_WORKSPACES,f)
+        filter!(ref->ref.value !== f,_COUNTERFLOW_WORKSPACE_RECENCY)
+        return true
+    end
+    released && GC.gc()
+    return nothing
+end
+
 function _counterflow_workspace(f::CounterflowDiffusionFlame)
     lock(_COUNTERFLOW_WORKSPACES_LOCK) do
         w=get(_COUNTERFLOW_WORKSPACES,f,nothing)
@@ -688,7 +919,7 @@ function counterflow_residual!(residual,f::CounterflowDiffusionFlame,u=f.state,
         w=CounterflowWorkspace(f);previous=nothing,dt=Inf,update_transport=true,
         nodes=eachindex(f.grid),freeze_source=false,update_excess=nodes==eachindex(f.grid),
         update_properties=true,faces=1:length(f.grid)-1,probe=false,reuse_thermo=false,
-        stats=_counterflow_stats(f))
+        stats=_counterflow_stats(f),residual_nodes=eachindex(f.grid),frozen_faces=1:0)
     stats.residual_evals+=1; COUNTERFLOW_STATS.residual_evals+=1
     p=w.properties
     # Mixture-averaged face viscosities come from the same transport evaluation.
@@ -699,6 +930,11 @@ function counterflow_residual!(residual,f::CounterflowDiffusionFlame,u=f.state,
                 viscosity=w.viscosity)
         else
             _flame_properties!(p,f,u;update_transport,nodes,freeze_source,faces,probe,reuse_thermo)
+            if !isempty(frozen_faces)
+                # These faces clip the probed species. Their coefficients are
+                # constant on this branch, but the signed node X gradient moves.
+                _flame_properties!(p,f,u;update_transport=false,nodes=1:0,faces=frozen_faces)
+            end
         end
         if probe
             _counterflow_radiation!(w.radiative_heat_loss,w.planck_absorption,f,u,p.X;nodes)
@@ -731,7 +967,7 @@ function counterflow_residual!(residual,f::CounterflowDiffusionFlame,u=f.state,
         # The multicomponent branch uses p.multi_transport for diffusion and
         # conductivity, so p.transport.binary, .diffusion and .conductivity
         # are intentionally left unpopulated here.
-        for j in 1:N-1
+        for j in faces
             Tmid=500*(u[1,j]+u[1,j+1])
             for k in 1:n
                 y=max(0.,.5*(u[k+1,j]+u[k+1,j+1]))
@@ -745,7 +981,7 @@ function counterflow_residual!(residual,f::CounterflowDiffusionFlame,u=f.state,
             w.viscosity[j]=_mixture_viscosity!(p.transport,f.gas,Tmid,p.xmid)
         end
     end
-    @inbounds for j in 1:N
+    @inbounds for j in residual_nodes
         if fixed_fuel
             residual[im,j]=j==1 ? u[im,1]-f.fuel_mass_flux :
                 u[im,j]-u[im,j-1]+(z[j]-z[j-1])*
@@ -838,15 +1074,123 @@ end
 # Catalytic walls add surface kinetics and keep the full finite-difference Jacobian.
 _counterflow_hybrid_chemistry(f)=(f isa CounterflowDiffusionFlame || f isa AbstractPremixedCounterflow) &&
     !(f isa CatalyticImpingingJet)
+
+# Add only d(transport coefficient)/dY. Colored probes with frozen face
+# coefficients already differentiate gradients, upwinding, density and cp.
+# Both endpoints contribute half of the same midpoint composition derivative.
+function _counterflow_mixture_face_jacobian!(A,f,u,w)
+    p=w.properties; gas=f.gas; MW=gas.MW; n=length(MW); B,N=size(u)
+    dflux=zeros(n,n); dmu=zeros(n); dlambda=zeros(n)
+    thermal=f.soret_enabled ? (J=zeros(n,n),H=zeros(n,n),product=zeros(n,n)) : nothing
+    projected=zeros(n); projected_thermal=zeros(n); gradient=zeros(n)
+    for face in 1:N-1
+        dz=f.grid[face+1]-f.grid[face]
+        T=500*(u[1,face]+u[1,face+1])
+        meanMW=_flame_midpoint_composition!(p.ymid,p.xmid,@view(u[2:n+1,face]),
+            @view(u[2:n+1,face+1]),MW,f.soret_enabled)
+        _mixture_composition_derivatives!(dmu,dlambda,dflux,p.transport,gas,
+            f.pressure,T,p.xmid,meanMW,f.flux_gradient_basis)
+        # X_i = (Y_i/M_i)/sum(Y/M). The normalization derivative subtracts
+        # J*X from every column. Signed midpoint Y is used for ordinary
+        # transport, while the Soret model clips negative midpoint species.
+        mu_projection=dot(dmu,p.xmid); lambda_projection=dot(dlambda,p.xmid)
+        mul!(projected,dflux,p.xmid)
+        if thermal!==nothing
+            _mixture_soret_derivatives!(thermal.J,thermal.H,thermal.product,
+                p.mixture_thermal,f.multicomponent_data,f.pressure,T,p.xmid)
+            mul!(projected_thermal,thermal.J,p.xmid)
+        end
+        inverseMW=0.0
+        @inbounds for k in 1:n
+            y=.5*(u[k+1,face]+u[k+1,face+1])
+            inverseMW+=(f.soret_enabled ? max(y,0.0) : y)/MW[k]
+            gradient[k]=f.flux_gradient_basis===:mass ?
+                (u[k+1,face+1]-u[k+1,face])/dz : (p.X[k,face+1]-p.X[k,face])/dz
+        end
+        dlogT=1000*(u[1,face+1]-u[1,face])/(dz*T)
+        @inbounds for m in 1:n
+            clipped=f.soret_enabled && u[m+1,face]+u[m+1,face+1]<0
+            dx=clipped ? 0.0 : .5/(inverseMW*MW[m])
+            dmu[m]=(dmu[m]-mu_projection)*dx
+            dlambda[m]=(dlambda[m]-lambda_projection)*dx
+            dmean=f.soret_enabled ? MW[m]-meanMW : -meanMW
+            mass_correction=f.flux_gradient_basis===:mass ? f.pressure/(R*T)*dmean : 0.0
+            flux_sum=0.0
+            for k in 1:n
+                dprefactor=dflux[k,m]-projected[k]+mass_correction*p.transport.diffusion[k]
+                dflux[k,m]=-dx*gradient[k]*dprefactor
+                flux_sum+=dflux[k,m]
+            end
+            for k in 1:n
+                dflux[k,m]-=u[k+1,face]*flux_sum
+                if thermal!==nothing
+                    dflux[k,m]-=dx*(thermal.J[k,m]-projected_thermal[k])*dlogT
+                end
+            end
+        end
+        for j in face:face+1
+            sign=j==face ? -1.0 : 1.0
+            if j==1 || j==N
+                excess=j==1 ? w.excess_left : w.excess_right
+                for m in 1:n,k in 1:n
+                    k==excess && continue
+                    for node in face:face+1
+                        _flame_band_add!(A,B,j,k+1,node,m+1,sign*dflux[k,m])
+                    end
+                end
+                continue
+            end
+            jm,jp=u[B,j]>0 ? (j-1,j) : (j,j+1)
+            cell=(f.grid[j+1]-f.grid[j-1])/2
+            scale=_flame_timescale/p.rho[j]
+            cpmean=0.0
+            for k in 1:n
+                cpmean+=u[k+1,j]*p.cp[k,j]/MW[k]
+                gradient[k]=.5*(p.h[k,jp]-p.h[k,jm])/((f.grid[jp]-f.grid[jm])*MW[k])
+            end
+            @inbounds for m in 1:n
+                heatflux=dot(@view(dflux[:,m]),gradient)
+                energy=scale/cpmean*(-sign*dlambda[m]*(u[1,face+1]-u[1,face])/(dz*cell)-heatflux/1000)
+                shear=-sign*scale*dmu[m]*(u[B-2,face+1]-u[B-2,face])/(dz*cell)
+                for node in face:face+1
+                    _flame_band_add!(A,B,j,B-2,node,m+1,shear)
+                    _counterflow_energy_active(f) && _flame_band_add!(A,B,j,1,node,m+1,energy)
+                    for k in 1:n
+                        _flame_band_add!(A,B,j,k+1,node,m+1,sign*scale/cell*dflux[k,m])
+                    end
+                end
+            end
+        end
+    end
+    return A
+end
+
 function _counterflow_probe_columns!(f,u,w,r,components;previous,dt,hybrid,update_properties,
-        restore,local_probe_faces=false,stats)
+        restore,local_probe_faces=false,update_transport=false,accurate_probe=false,stats)
     B,N=size(u); kl=ku=2B-1
     p=w.properties
+    A=_counterflow_assembly(w)
     restore_radiation=local_probe_faces && f.radiation_enabled
-    for k in components, color in 1:3
+    base=update_transport ? (conductivity=copy(p.conductivity),viscosity=copy(w.viscosity),
+        diffusion=copy(p.diffusion_prefactor),thermal=copy(p.thermal_diffusion)) : nothing
+    # A multicomponent face contains an entire species-by-species matrix.
+    # Probe one node at a time so only its two incident matrices need saving.
+    multi=update_transport && f.transport_model===:multicomponent
+    saved_multi=multi ? similar(p.multi_prefactor,size(p.multi_prefactor,1),
+        size(p.multi_prefactor,2),2) : nothing
+    updated=multi ? _FlamePropertyNodes(Vector{Int}(undef,2),0) : nothing
+    frozen_faces=multi ? _FlamePropertyNodes(Vector{Int}(undef,2),0) : (1:0)
+    second=accurate_probe ? similar(r) : nothing
+    for k in components, color in 1:3, nodes in (multi ? (j:j for j in color:3:N) : (color:3:N,))
         face_count=0
-        for j in color:3:N
-            w.steps[j]=1e-7*max(abs(u[k,j]),k==1 ? .1 : k<=f.gas.n_species+1 ? 1e-5 : .01)
+        for j in nodes
+            # The adjoint differentiates the physical residual. A second-order
+            # forward stencil allows a larger perturbation without crossing
+            # a clipped zero species in the negative direction.
+            w.steps[j]=accurate_probe ? cbrt(eps())*max(abs(u[k,j]),.1) :
+                1e-7*max(abs(u[k,j]),k==1 ? .1 : k<=f.gas.n_species+1 ? 1e-5 : .01)
+            # Preserve the active upwind branch near a stagnation point.
+            accurate_probe && k==B && u[k,j]<=0 && (w.steps[j]=-w.steps[j])
             w.perturbed[k,j]=u[k,j]+w.steps[j]
             if local_probe_faces
                 # Same-color nodes are three apart and share no faces.
@@ -857,15 +1201,40 @@ function _counterflow_probe_columns!(f,u,w,r,components;previous,dt,hybrid,updat
             end
         end
         local_probe_faces && (p.probe_faces.count=face_count)
+        faces=local_probe_faces ? p.probe_faces : (1:N-1)
+        if multi
+            updated.count=0; frozen_faces.count=0
+            for (index,face) in enumerate(p.probe_faces)
+                @views copyto!(saved_multi[:,:,index],p.multi_prefactor[:,:,face])
+                target=k!=1 && u[k,face]+u[k,face+1]<0 ? frozen_faces : updated
+                target.count+=1
+                target.indices[target.count]=face
+            end
+            faces=updated
+        end
+        residual_nodes=multi ? (max(1,first(nodes)-1):min(N,last(nodes)+1)) : (1:N)
         counterflow_residual!(w.residual_perturbed,f,w.perturbed,w;previous,dt,
-            update_transport=false,nodes=color:3:N,freeze_source=hybrid,update_excess=false,
-            update_properties,faces=local_probe_faces ? p.probe_faces : (1:N-1),
-            probe=local_probe_faces,reuse_thermo=local_probe_faces && k!=1,stats)
-        for j in color:3:N
+            update_transport,nodes,freeze_source=hybrid,update_excess=false,
+            update_properties,faces,frozen_faces,
+            probe=local_probe_faces,reuse_thermo=local_probe_faces && k!=1,stats,residual_nodes)
+        if accurate_probe
+            for j in nodes
+                w.perturbed[k,j]=u[k,j]+2w.steps[j]
+            end
+            counterflow_residual!(second,f,w.perturbed,w;previous,dt,
+                update_transport,nodes,freeze_source=hybrid,update_excess=false,
+                update_properties,faces,frozen_faces,
+                probe=local_probe_faces,reuse_thermo=local_probe_faces && k!=1,stats,residual_nodes)
+        end
+        for j in nodes
             column=(j-1)*B+k
             for jj in max(1,j-1):min(N,j+1),kk in 1:B
                 row=(jj-1)*B+kk
-                w.band[kl+ku+1+row-column,column]=(w.residual_perturbed[kk,jj]-r[kk,jj])/w.steps[j]
+                change=w.residual_perturbed[kk,jj]-r[kk,jj]
+                if accurate_probe
+                    change=2change-.5*(second[kk,jj]-r[kk,jj])
+                end
+                A[kl+ku+1+row-column,column]=change/w.steps[j]
             end
             w.perturbed[k,j]=u[k,j]
             if restore
@@ -887,8 +1256,15 @@ function _counterflow_probe_columns!(f,u,w,r,components;previous,dt,hybrid,updat
             end
         end
         if local_probe_faces
-            @inbounds for face in p.probe_faces
+            @inbounds for (index,face) in enumerate(p.probe_faces)
                 copyto!(@view(p.flux[:,face]),@view(p.base_flux[:,face]))
+                if update_transport
+                    p.conductivity[face]=base.conductivity[face]
+                    w.viscosity[face]=base.viscosity[face]
+                    @views copyto!(p.diffusion_prefactor[:,face],base.diffusion[:,face])
+                    @views copyto!(p.thermal_diffusion[:,face],base.thermal[:,face])
+                    multi && (@views copyto!(p.multi_prefactor[:,:,face],saved_multi[:,:,index]))
+                end
             end
         end
     end
@@ -897,18 +1273,21 @@ end
 # On entry r, w.properties (including flux and transport), w.viscosity and
 # w.radiative_heat_loss must come from a residual evaluation at unperturbed u.
 # An accepted Newton trial supplies that evaluation when its residual is reused.
-function _counterflow_jacobian!(f,u,w,r;previous=nothing,dt=Inf,analytic=true)
+function _counterflow_jacobian!(f,u,w,r;previous=nothing,dt=Inf,analytic=true,
+        update_transport=false,stats=solver_stats(f)::CounterflowStats)
     B=size(u,1); n=f.gas.n_species
-    fill!(w.band,0)
+    A=_counterflow_assembly(w)
+    fill!(A,0)
     copyto!(w.perturbed,u)
     p=w.properties
     # CatalyticImpingingJet rewrites the final face flux in its residual.
     local_probe_faces=_counterflow_hybrid_chemistry(f)
     hybrid=analytic && local_probe_faces
-    stats=solver_stats(f)::CounterflowStats  # unwraps premixed and catalytic flows
+    update_transport && !(f isa CounterflowDiffusionFlame) &&
+        throw(ArgumentError("transport Jacobian requires a counterflow diffusion flame"))
     skip_properties=f isa CounterflowDiffusionFlame
     _counterflow_probe_columns!(f,u,w,r,n+2:B;previous,dt,hybrid,
-        update_properties=!skip_properties,restore=false,stats)
+        update_properties=!skip_properties,restore=false,accurate_probe=update_transport,stats)
 
     copyto!(p.base_X,p.X); copyto!(p.base_rho,p.rho)
     copyto!(p.base_cp,p.cp); copyto!(p.base_h,p.h); copyto!(p.base_source,p.source)
@@ -919,22 +1298,31 @@ function _counterflow_jacobian!(f,u,w,r;previous=nothing,dt=Inf,analytic=true)
             copyto!(w.base_planck_absorption,w.planck_absorption)
         end
     end
-    _counterflow_probe_columns!(f,u,w,r,1:n+1;previous,dt,hybrid,
-        update_properties=true,restore=true,local_probe_faces,stats)
+    if update_transport && f.transport_model===:mixture_averaged
+        _counterflow_probe_columns!(f,u,w,r,1:1;previous,dt,hybrid,update_transport,
+            update_properties=true,restore=true,local_probe_faces,accurate_probe=true,stats)
+        _counterflow_probe_columns!(f,u,w,r,2:n+1;previous,dt,hybrid,
+            update_properties=true,restore=true,local_probe_faces,accurate_probe=true,stats)
+        _counterflow_mixture_face_jacobian!(A,f,u,w)
+    else
+        _counterflow_probe_columns!(f,u,w,r,1:n+1;previous,dt,hybrid,update_transport,
+            update_properties=true,restore=true,local_probe_faces,accurate_probe=update_transport,stats)
+    end
     if skip_properties && !local_probe_faces
         # The final species color rewrites every face. Restore the base face
         # flux and radiation once for consecutive builds and recursive FD fallback.
         _flame_properties!(p,f,u;update_transport=false,nodes=1:0)
         _counterflow_radiation!(w.radiative_heat_loss,w.planck_absorption,f,u,p.X)
     end
-    hybrid && (_counterflow_chemistry_jacobian!(f,u,w) ||
-        (_counterflow_stats(f).fd_jacobians+=1; COUNTERFLOW_STATS.fd_jacobians+=1;
-         return _counterflow_jacobian!(f,u,w,r;previous,dt,analytic=false)))
-    return w.band
+    hybrid && (_counterflow_chemistry_jacobian!(f,u,w;stats) ||
+        (stats.fd_jacobians+=1; COUNTERFLOW_STATS.fd_jacobians+=1;
+         return _counterflow_jacobian!(f,u,w,r;previous,dt,analytic=false,update_transport,stats)))
+    return A
 end
 
-function _counterflow_chemistry_jacobian!(f,u,w)
+function _counterflow_chemistry_jacobian!(f,u,w;stats=solver_stats(f))
     p=w.properties;n=f.gas.n_species;B,N=size(u);G=w.source_gradient;MW=f.gas.MW
+    A=_counterflow_assembly(w)
     @inbounds for j in 2:N-1
         if !_flame_source_jacobian!(G,w.derivatives,f.gas,f.pressure,1000u[1,j],
                 @view(u[2:n+1,j]),@view(p.X[:,j]),@view(p.h[:,j]),p.rate_caches[j])
@@ -944,7 +1332,7 @@ function _counterflow_chemistry_jacobian!(f,u,w)
             _flame_source_jacobian!(G,w.derivatives,f.gas,f.pressure,1000u[1,j],
                 max.(@view(u[2:n+1,j]),1e-30),max.(@view(p.X[:,j]),1e-30),
                 @view(p.h[:,j]),p.rate_caches[j]) ||
-                (_counterflow_stats(f).chem_jac_failures+=1;
+                (stats.chem_jac_failures+=1;
                 COUNTERFLOW_STATS.chem_jac_failures+=1; return false)
         end
         species=_flame_timescale/p.rho[j]
@@ -959,10 +1347,10 @@ function _counterflow_chemistry_jacobian!(f,u,w)
                 for k in 1:n
                     heat+=p.h[k,j]*G[k,l]
                 end
-                _flame_band_add!(w.band,B,j,1,j,l,energy*heat)
+                _flame_band_add!(A,B,j,1,j,l,energy*heat)
             end
             for k in 1:n
-                _flame_band_add!(w.band,B,j,k+1,j,l,species*MW[k]*G[k,l])
+                _flame_band_add!(A,B,j,k+1,j,l,species*MW[k]*G[k,l])
             end
         end
     end
@@ -980,6 +1368,23 @@ function _counterflow_residual_scales!(scales,J,u,bw)
         scales[i]=max(1.,scales[i])
     end
     scales
+end
+
+function _counterflow_residual_scales!(scales,a::_CounterflowBlocks,u,bw)
+    B,N = size(u)
+    fill!(scales,0.)
+    for j in 1:N, k in 1:B
+        uk = abs(u[k,j])
+        for i in max(1,j-1):min(N,j+1)
+            block = i == j ? a.D[j] : i < j ? a.U[i] : a.L[j]
+            offset = (i-1)*B
+            @inbounds for l in 1:B
+                scales[offset+l] += abs(block[l,k])*uk
+            end
+        end
+    end
+    scales .= max.(1.,scales)
+    return scales
 end
 
 function _counterflow_constraints_converged(f,r,tol,w)
@@ -1137,19 +1542,20 @@ function _counterflow_newton!(f,w;previous=nothing,dt=Inf,maxiters=0,tolerance=1
                 J=_counterflow_jacobian!(f,u,w,r;previous,dt,analytic)
                 w.jac_evals+=1
                 cs.jacobians+=1; COUNTERFLOW_STATS.jacobians+=1
-                copyto!(w.jacobian,w.band)
+                _save_counterflow_matrix!(w)
                 scaled_convergence && _counterflow_residual_scales!(residual_scales,J,u,bandwidth)
-                _,w.pivots=LinearAlgebra.LAPACK.gbtrf!(bandwidth,bandwidth,length(u),J)
+                _factor_counterflow_matrix!(w,bandwidth,length(u))
                 w.jac_age=0; w.jac_dt=dt; w.jac_valid=true
                 refreshed=true
             elseif w.jac_dt!=dt
-                transient_update!(w.jacobian,f,w.jac_dt,dt,
+                transient_update!(_counterflow_raw(w),f,w.jac_dt,dt,
                     skip_dependent_transient)
-                copyto!(w.band,w.jacobian)
-                _,w.pivots=LinearAlgebra.LAPACK.gbtrf!(bandwidth,bandwidth,length(u),w.band)
+                _restore_counterflow_matrix!(w)
+                _factor_counterflow_matrix!(w,bandwidth,length(u))
                 w.jac_dt=dt
             end
-            _flame_solve_correction!(correction,w.band,w.pivots,vec(r),bandwidth)
+            correction .= .-vec(r)
+            _counterflow_newton_backsolve!(w,correction)
             reshape(correction,size(u))
         catch e
             weighted_steady && (w.jac_valid=false)
@@ -1206,7 +1612,7 @@ function _counterflow_newton!(f,w;previous=nothing,dt=Inf,maxiters=0,tolerance=1
                     # Cantera accepts a damping when the next weighted correction
                     # s1 satisfies s1<1 or s1<s0 (MultiNewton.cpp).
                     copyto!(trial_correction,vec(rt))
-                    LinearAlgebra.LAPACK.gbtrs!('N',bandwidth,bandwidth,length(u),w.band,w.pivots,trial_correction)
+                    _counterflow_newton_backsolve!(w,trial_correction)
                     trial_merit=_flame_policy_correction_norm(reshape(trial_correction,size(u)),weights,f,newton_options)
                     contracts = if residual_merit_damping
                         norm(rt)<norm(r)*(1-1e-4*alpha)
@@ -1291,7 +1697,7 @@ function _counterflow_steady!(f;max_time_steps=800,timestep=Ref(_COUNTERFLOW_INI
         growth_factor=1.5,growth_strategy=:fixed_growth,step_callback=nothing,analytic=true,
         newton_maxiters=0,transient_newton_maxiters=0,
         skip_dependent_transient=false,transient_update! = _counterflow_transient_update!,
-        newton_options=NewtonPolicyOptions(),interrupt=nothing,eval_count=nothing)
+        newton_options=NewtonPolicyOptions(),interrupt=nothing,eval_count=nothing,workspace=nothing)
     newton_options=_newton_policy(newton_options,newton_options.cantera_compatible)
     # One entry in both the flame's own stats and the family global.
     owned=_counterflow_stats(f)
@@ -1303,7 +1709,7 @@ function _counterflow_steady!(f;max_time_steps=800,timestep=Ref(_COUNTERFLOW_INI
     t0=time()
     converged=_counterflow_steady_impl!(f;max_time_steps,timestep,loglevel,
         growth_factor,growth_strategy,step_callback,analytic,newton_maxiters,
-        transient_newton_maxiters,skip_dependent_transient,transient_update!,newton_options,interrupt,eval_count)
+        transient_newton_maxiters,skip_dependent_transient,transient_update!,newton_options,interrupt,eval_count,workspace)
     for (s,snap) in zip(objs,snaps)
         push!(s.calls,(length(f.grid),timestep[],s.newton_iterations-snap[1],
             s.jacobians-snap[2],s.time_steps-snap[3],s.time_step_failures-snap[4],
@@ -1353,9 +1759,9 @@ end
 # Only a successfully completed steady solve can publish its factors. Check
 # the old dt before resetting it: an early residual exit can leave a transient
 # factor in the workspace without ever solving the steady linear system.
-function _counterflow_steady_impl!(f;analytic=true,
+function _counterflow_steady_impl!(f;analytic=true,workspace=nothing,
         transient_update! = _counterflow_transient_update!,newton_options=NewtonPolicyOptions(),kwargs...)
-    w=_counterflow_workspace(f)
+    w=isnothing(workspace) ? _counterflow_workspace(f) : workspace
     policy=_newton_policy(newton_options,newton_options.cantera_compatible)
     reuse=policy.steady_convergence===:weighted_step
     key=f isa CounterflowDiffusionFlame && reuse && transient_update! === _counterflow_transient_update! ?
@@ -1517,6 +1923,11 @@ The eight most recently used diffusion flames can retain a workspace. The cache
 checks object identity for reaction and multicomponent transport data. Edits
 inside these objects can affect reuse and convergence rate. Residual evaluations
 still use the current model and the usual convergence criteria.
+
+The default linear solver is `:banded`. Pass `linear_solver=:block_tridiagonal`
+to factor the three grid stencil blocks per node with block elimination.
+Newton corrections use one iterative refinement step with a compensated
+linear residual. The solver reuses its private blocks across grid refinement.
 """
 function solve!(f::CounterflowDiffusionFlame;kwargs...)
     try
@@ -1557,7 +1968,7 @@ function _counterflow_refine_passes!(f, steady!, retry_on_regrid!; refine_grid, 
 end
 
 function _solve_counterflow_diffusion!(f::CounterflowDiffusionFlame;refine_grid=true,ratio=4.,slope=.2,curve=.3,prune=0.,
-        max_points=1200,max_time_steps=800,loglevel=0,
+        max_points=1200,max_time_steps=800,loglevel=0,linear_solver::Symbol=:banded,
         initial_time_step=_COUNTERFLOW_INITIAL_TIME_STEP,auto=true,
         time_step_growth_factor=1.5,time_step_growth_strategy=:fixed_growth,
         time_step_callback=nothing,time_step_regrid=0,jacobian_mode=:auto,interrupt=nothing,
@@ -1565,6 +1976,7 @@ function _solve_counterflow_diffusion!(f::CounterflowDiffusionFlame;refine_grid=
         _steady_solve = _counterflow_steady!, _refine! = _refine_flame!,
         newton_options=nothing,cantera_compatible::Bool=false)
     _check_counterflow_refine_criteria(ratio,slope,curve,prune)
+    _check_counterflow_linear_solver(linear_solver)
     isfinite(initial_time_step) && initial_time_step>0 || throw(ArgumentError("positive finite initial time step required"))
     cantera_compatible && (jacobian_mode = :auto)
     _check_timestep_controls(time_step_growth_factor,time_step_growth_strategy,time_step_regrid,jacobian_mode)
@@ -1575,7 +1987,7 @@ function _solve_counterflow_diffusion!(f::CounterflowDiffusionFlame;refine_grid=
     newton_options = _newton_policy(newton_options,cantera_compatible)
     reset!(_counterflow_stats(f))  # per-flame counters report this solve only
     _bump_counterflow_solve_generation!(f)
-    _counterflow_stats(f).last_solve_options=(;jacobian_mode,newton_options,
+    _counterflow_stats(f).last_solve_options=(;jacobian_mode,newton_options,linear_solver,
         staged_ladder=false,auto,refine_grid,ratio,slope,curve,prune,max_points,
         max_time_steps,loglevel,initial_time_step,time_step_growth_factor,
         time_step_growth_strategy,time_step_callback,time_step_regrid)
@@ -1583,10 +1995,28 @@ function _solve_counterflow_diffusion!(f::CounterflowDiffusionFlame;refine_grid=
         step_callback=time_step_callback,analytic=jacobian_mode!==:finite_difference,newton_options,
         interrupt,eval_count=isnothing(interrupt) ? nothing : Ref(0))
     timestep=Ref(Float64(initial_time_step))
-    steady!(flow)=_steady_solve(flow;max_time_steps,timestep,loglevel,controls...,
-        newton_maxiters=newton_options.counterflow_steady_maxiters,
-        transient_newton_maxiters=newton_options.counterflow_transient_maxiters,
-        transient_update! = _transient_update!)
+    # Opt-in factors live only for this call. Reuse their individual blocks
+    # across grid refinement without overlapping two large allocations.
+    linear_solver === :block_tridiagonal && _release_counterflow_workspace!(f)
+    private_work = nothing
+    function steady!(flow)
+        workspace_arg = if linear_solver === :block_tridiagonal
+            if isnothing(private_work)
+                private_work = CounterflowWorkspace(flow;linear_solver)
+            elseif size(private_work.perturbed) != size(flow.state) ||
+                    !_flame_workspace_matches(private_work.properties,_counterflow_property_adapter(flow))
+                a = _resize_blocks!(private_work.blocks,length(flow.grid))
+                private_work = _counterflow_workspace_with_blocks(flow,a)
+            end
+            (;workspace=private_work)
+        else
+            (;)
+        end
+        return _steady_solve(flow;max_time_steps,timestep,loglevel,controls...,workspace_arg...,
+            newton_maxiters=newton_options.counterflow_steady_maxiters,
+            transient_newton_maxiters=newton_options.counterflow_transient_maxiters,
+            transient_update! = _transient_update!)
+    end
     if !isnothing(f.control_points)
         isempty(f.fixed_temperature) || throw(ArgumentError("two-point control conflicts with fixed_temperature"))
         zL,_,zR,_=f.control_points

@@ -2,11 +2,35 @@ using Test, Arrhenius, LinearAlgebra
 
 struct StopJacobianProbe <: Exception end
 
-function _reuse_test_flame()
-    gas=CreateSolution(joinpath(@__DIR__,"..","mechanism","h2o2.yaml"))
+@testset "compact counterflow factors and unshifted products" begin
+    B,N = 3,5
+    a = Arrhenius._CounterflowBlocks(B,N)
+    A = zeros(B*N,B*N)
+    for j in 1:N, i in max(1,j-1):min(N,j+1), l in 1:B, k in 1:B
+        row,col = (i-1)*B+k,(j-1)*B+l
+        v = sin(row+2col)/5 + (row == col ? 2.0 : 0.0)
+        A[row,col] = a[4B-1+row-col,col] = v
+    end
+    # A singular inlet block, as in the physical mass-flux boundary stencil.
+    a.D[1][:,end] .= 0
+    A[1:B,B] .= 0
+    b = cos.(1:B*N)
+    for shift in (0.,0.01)
+        Arrhenius._factor_blocks!(a,shift)
+        for (trans,M) in (('N',A),('T',transpose(A)))
+            x = Arrhenius._solve_blocks!(a,trans,copy(b))
+            @test norm((M+shift*I)*x-b,Inf) < 1e-12
+            y = Arrhenius._product_blocks!(similar(b),a,trans,b)
+            @test y ≈ M*b rtol=1e-15
+        end
+    end
+end
+
+function _reuse_test_flame(mechanism="h2o2";linear_solver=:banded)
+    gas=CreateSolution(joinpath(@__DIR__,"..","mechanism",mechanism*".yaml"))
     f=CounterflowDiffusionFlame(gas;fuel="H2:1",oxidizer="O2:1",mdot_fuel=.5,
         mdot_oxidizer=3.,T_oxidizer=500.,grid=collect(range(0,.018;length=12)))
-    solve!(f;refine_grid=false,max_time_steps=100)
+    solve!(f;linear_solver,refine_grid=false,max_time_steps=100)
 end
 
 function _reuse_target_step!(f)
@@ -41,6 +65,40 @@ end
 
 @testset "weighted counterflow Jacobian lifetime" begin
     seed=_reuse_test_flame()
+    @testset "cold-start compact solver parity" begin
+        for mechanism in ("h2o2","gri30")
+            banded = mechanism == "h2o2" ? seed : _reuse_test_flame(mechanism)
+            compact = _reuse_test_flame(mechanism;linear_solver=:block_tridiagonal)
+            @test maximum(abs,banded.state-compact.state) < 1e-11
+            for count in (:newton_iterations,:jacobians,:time_steps,:time_step_failures)
+                @test getproperty(solver_stats(compact),count) == getproperty(solver_stats(banded),count)
+            end
+        end
+    end
+    @testset "compact continuation from the same flame" begin
+        compact = deepcopy(seed)
+        banded = deepcopy(seed)
+        wb = CounterflowWorkspace(banded)
+        wc = CounterflowWorkspace(compact;linear_solver=:block_tridiagonal)
+        @test isempty(wc.band) && isempty(wc.jacobian)
+        @test isempty(wb.properties.band) && isempty(wb.properties.steady_jacobian)
+        @test isempty(wc.properties.perturbed) && isempty(wc.properties.residual_perturbed)
+        @test isempty(wc.properties.correction)
+        @test Base.summarysize(wc) < Base.summarysize(wb)
+        # A nonzero residual makes solve! exercise the alternate factorization.
+        compact.fuel_mass_flux *= 1.001
+        banded.fuel_mass_flux = compact.fuel_mass_flux
+        solve!(compact;linear_solver=:block_tridiagonal,refine_grid=false,auto=false)
+        solve!(banded;refine_grid=false,auto=false)
+        @test maximum(abs,compact.state-banded.state) < 1e-11
+        compact.state .= banded.state
+        opts = (;parameter=:inlet_flux_scale,steps=1,ds=.005)
+        pc = last(pseudo_arclength!(compact;linear_solver=:block_tridiagonal,opts...))
+        pb = last(pseudo_arclength!(banded;opts...))
+        @test abs(pc.parameter-pb.parameter) < 1e-11
+        @test maximum(abs,pc.state-pb.state) < 1e-11
+        @test !haskey(Arrhenius._COUNTERFLOW_WORKSPACES,compact)
+    end
     controlled=_test_control_reuse(seed,true)
     policy=NewtonPolicyOptions(steady_convergence=:weighted_step)
     opts=(;refine_grid=false,auto=false,newton_options=policy)

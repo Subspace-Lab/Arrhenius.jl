@@ -1,4 +1,5 @@
 using Test, Arrhenius
+using LinearAlgebra
 
 function _check_counterflow_viscosity(gas)
     w=TransportWorkspace(gas)
@@ -13,6 +14,166 @@ function _check_counterflow_viscosity(gas)
         @test w.molecular_weights==gas.MW
         @test w.weight_quarter_ratio==full.weight_quarter_ratio
         @test w.inverse_phi_denominator==full.inverse_phi_denominator
+    end
+end
+
+# Independent reference: perturb one unknown and recompute the complete
+# residual, including chemistry and every face coefficient, for each sign.
+function _check_transport_jacobian(f)
+    u=f.state; B,N=size(u); n=f.gas.n_species
+    w=CounterflowWorkspace(f); ref=CounterflowWorkspace(f)
+    r=similar(u); plus=similar(u); minus=similar(u); trial=copy(u)
+    counterflow_residual!(r,f,u,w)
+    p=w.properties
+    fields=(p.conductivity,w.viscosity,p.diffusion_prefactor,p.thermal_diffusion,
+        p.multi_prefactor,p.flux,p.X,p.rho,p.cp,p.h,p.source,w.radiative_heat_loss,w.planck_absorption)
+    before=map(copy,fields)
+    band=Arrhenius._counterflow_jacobian!(f,u,w,r;update_transport=true)
+    @test all(isequal.(fields,before))
+    block_workspace=CounterflowWorkspace(f;linear_solver=:block_tridiagonal)
+    counterflow_residual!(r,f,u,block_workspace)
+    blocks=Arrhenius._counterflow_jacobian!(f,u,block_workspace,r;update_transport=true)
+    agree=true
+    reference=zeros(B*N,B*N); actual=similar(reference); fill!(actual,0.0)
+    for j in 1:N,k in 1:B
+        h=cbrt(eps())*max(abs(u[k,j]),k<=n+1 ? .02 : .1)
+        trial[k,j]=u[k,j]+h
+        counterflow_residual!(plus,f,trial,ref;update_excess=false)
+        trial[k,j]=u[k,j]-h
+        counterflow_residual!(minus,f,trial,ref;update_excess=false)
+        trial[k,j]=u[k,j]
+        column=(j-1)*B+k
+        reference[:,column].=vec(plus.-minus)./(2h)
+        for i in max(1,j-1):min(N,j+1),l in 1:B
+            row=(i-1)*B+l
+            actual[row,column]=band[4B-1+row-column,column]
+            agree &= isequal(actual[row,column],blocks[4B-1+row-column,column])
+        end
+    end
+    @test agree
+    block_errors=Float64[]
+    for j in 1:N, i in max(1,j-1):min(N,j+1)
+        rows=(i-1)*B+1:i*B; cols=(j-1)*B+1:j*B
+        J=@view reference[rows,cols]
+        push!(block_errors,norm(actual[rows,cols]-J,Inf)/norm(J,Inf))
+    end
+    column_error=maximum(norm(actual[:,i]-reference[:,i],Inf)/norm(reference[:,i],Inf)
+                         for i in axes(actual,2))
+    @info "Counterflow FD relative errors (n=$n, $(f.transport_model), $(f.flux_gradient_basis), Soret=$(f.soret_enabled)): max block=$(maximum(block_errors)), max column=$column_error"
+    @test maximum(block_errors)<1e-6
+    @test column_error<1e-6
+end
+
+@testset "Transport-updated counterflow Jacobian" begin
+    for (mech,fuel) in (("h2o2","H2:1"),("gri30","CH4:1"))
+        path=joinpath(@__DIR__,"..","mechanism",mech*".yaml")
+        gas=CreateSolution(path); n=gas.n_species
+        sidecar=path*".multicomponent.npz"
+        if !isfile(sidecar) && haskey(ENV,"CANTERA_MULTICOMPONENT_REFERENCE")
+            sidecar=joinpath(ENV["CANTERA_MULTICOMPONENT_REFERENCE"],mech*"-transport.npz")
+        end
+        data=isfile(sidecar) ? MultiTransportData(sidecar,gas) : nothing
+        f=CounterflowDiffusionFlame(gas;fuel,oxidizer="O2:1",mdot_fuel=.24,mdot_oxidizer=.72,
+            P=.001one_atm,grid=range(0.,.007;length=5))
+        f.multicomponent_data=data
+        f.state[1,:]=[.32,.63,.89,.72,.42]
+        f.state[end-2,:]=[.02,.05,.08,.06,.03]
+        f.state[end-1,:].=-.3
+        f.state[end,:]=[.24,.16,.07,-.23,-.72]
+        for j in axes(f.state,2)
+            y=[1.5+.35sin(.73k+j)+.28cos(.4k-1.3j) for k in 1:n]
+            f.state[2:n+1,j].=y.*((.97+.01j)/sum(y))
+        end
+        for (model,basis,soret) in ((:mixture_averaged,:mole,false),(:mixture_averaged,:mass,false),
+                (:mixture_averaged,:mole,true),(:mixture_averaged,:mass,true),
+                (:multicomponent,:mole,false),(:multicomponent,:mole,true))
+            @testset "$mech $model $basis Soret=$soret" begin
+                if (soret || model===:multicomponent) && isnothing(data)
+                    @test_skip isfile(sidecar)
+                else
+                    f.transport_model=model; f.flux_gradient_basis=basis
+                    f.soret_enabled=soret
+                    _check_transport_jacobian(f)
+                end
+            end
+        end
+    end
+end
+
+@testset "Large Soret Wilke contraction" begin
+    n=130
+    H=[cos(.07i*j) for i in 1:n,j in 1:n]
+    v=[.6+sin(.13i) for i in 1:n]
+    viscosity=[1e-5*(1.1+.8cos(.3i)) for i in 1:n]
+    for mw in (fill(32.0,n),collect(range(32.,63.99;length=n)))
+        phi=[(1+sqrt(viscosity[i]/viscosity[j])*(mw[j]/mw[i])^.25)^2/
+             sqrt(8*(1+mw[i]/mw[j])) for i in 1:n,j in 1:n]
+        actual=similar(H)
+        Arrhenius._soret_wilke_product!(actual,H,v,(;viscosity,phi),mw)
+        reference=H*Diagonal(v)*phi
+        @test norm(actual-reference,Inf)/norm(reference,Inf)<5e-14
+    end
+end
+
+@testset "Signed and trace midpoint composition" begin
+    path=joinpath(@__DIR__,"..","mechanism","h2o2.yaml")
+    gas=CreateSolution(path); n=gas.n_species
+    f=CounterflowDiffusionFlame(gas;fuel="H2:1",oxidizer="O2:1",mdot_fuel=.24,
+        mdot_oxidizer=.72,grid=range(0.,.01;length=5))
+    f.multicomponent_data=MultiTransportData(path*".multicomponent.npz",gas;mechanism=path)
+    u=f.state; B,N=size(u)
+    u[2:n+1,:].=0
+    u[1,:]=[.4,.7,.9,.75,.35]
+    u[2,:]=[.18,.26,.4,.6,1.]
+    u[5,:]=[.79,.71,.59,.39,0.]
+    u[6,:]=[-1e-5,-2e-5,0.,0.,0.]
+    for soret in (false,true), basis in (:mass,:mole)
+        f.soret_enabled=soret; f.flux_gradient_basis=basis
+        full=CounterflowWorkspace(f); frozen=CounterflowWorkspace(f)
+        rf=similar(u); rz=similar(u); trial=copy(u)
+        counterflow_residual!(rf,f,u,full); counterflow_residual!(rz,f,u,frozen)
+        A=zeros(6B-2,B*N)
+        Arrhenius._counterflow_mixture_face_jacobian!(A,f,u,full)
+        @test all(isfinite,A)
+        # At the left boundary all transport dependence is in its one face.
+        # Forward differences exercise the right-hand derivative at zero.
+        for m in (1,2,5)
+            differences=map((1.,.5)) do step
+                h=step*1e-6
+                trial[m+1,1]=u[m+1,1]+h
+                counterflow_residual!(rf,f,trial,full;update_excess=false)
+                counterflow_residual!(rz,f,trial,frozen;update_transport=false,update_excess=false)
+                trial[m+1,1]=u[m+1,1]
+                (rf[2:n+1,1]-rz[2:n+1,1])/h
+            end
+            reference=2differences[2]-differences[1]
+            actual=[A[4B-1+k-m,m+1] for k in 1:n]
+            @test norm(actual-reference,Inf)<2e-8*max(norm(reference,Inf),1e-2)
+        end
+        # Both endpoints of the last face have one pure species.
+        trial[:,N-1]=trial[:,N]
+        counterflow_residual!(rf,f,trial,full)
+        @test all(isfinite,Arrhenius._counterflow_jacobian!(f,trial,full,rf;update_transport=true))
+    end
+    # A positive FD step would change both the clipped MC coefficient branch
+    # and (at zero mass flux) the selected upwind enthalpy gradient.
+    f.transport_model=:multicomponent; f.soret_enabled=true; f.flux_gradient_basis=:mole
+    f.pressure=.001one_atm
+    u[2:n+1,:].+=.015; u[6,:].=-1e-9; u[B,3]=0.0
+    full=CounterflowWorkspace(f); ref=CounterflowWorkspace(f)
+    rf=similar(u); trial=copy(u); pert=similar(u)
+    counterflow_residual!(rf,f,u,full)
+    A=Arrhenius._counterflow_jacobian!(f,u,full,rf;update_transport=true)
+    for (k,j,rows) in ((6,1,2:n+1),(B,3,1:B))
+        changes=map((-1e-6,-2e-6)) do h
+            trial[k,j]=u[k,j]+h
+            counterflow_residual!(pert,f,trial,ref;update_excess=false)
+            trial[k,j]=u[k,j]
+            (pert[rows,j]-rf[rows,j])/h
+        end
+        reference=2changes[1]-changes[2]
+        actual=[A[4B-1+l-k,(j-1)*B+k] for l in rows]
+        @test norm(actual-reference,Inf)<1e-6*max(norm(reference,Inf),1e-2)
     end
 end
 
