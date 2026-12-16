@@ -234,3 +234,53 @@ function _mixture_transport!(w::TransportWorkspace, gas::Solution, P, T, X, basi
     return viscosity, (arithmetic + 1/harmonic)/2
 end
 export TransportWorkspace, mixture_transport!
+
+# Face composition derivatives of Wilke viscosity, mixture conductivity and
+# diffusion prefactors. Columns are with respect to X_m before normalization.
+# At fixed temperature each excluded-species sum changes by just one pair.
+function _mixture_composition_derivatives!(dmu,dlambda,dD,w,gas,P,T,X,meanMW,basis)
+    n=length(X); MW=gas.MW
+    _mixture_transport!(w,gas,P,T,X,basis)
+    F=w.floored_mole_fraction; mass=dot(X,MW)
+    harmonic=sum(F[k]/w.conductivity[k] for k in 1:n)
+    phi=zeros(n)
+    fill!(dmu,0.0)
+    @inbounds for k in 1:n
+        wilke=0.0; s=0.0; sm=0.0; other=0.0
+        for m in 1:n
+            phi[m]=muladd(w.root_viscosity[k]*w.inverse_root_viscosity[m],
+                       w.weight_quarter_ratio[m,k],1)^2*w.inverse_phi_denominator[m,k]
+            wilke+=F[m]*phi[m]
+            if m!=k
+                s+=F[m]*w.inverse_binary[m,k]
+                sm+=F[m]*MW[m]*w.inverse_binary[m,k]
+                other+=F[m]*MW[m]
+            end
+        end
+        dmu[k]+=w.viscosity[k]/wilke
+        D=w.diffusion[k]
+        for m in 1:n
+            dmu[m]-=F[k]*w.viscosity[k]*phi[m]/wilke^2
+            # The probes enter absent species from the positive side.
+            active=X[m]>=1e-20 || iszero(X[m])
+            pair=m!=k && active
+            derivative=if n==1
+                0.0
+            elseif basis===:mass
+                denom_derivative=pair ? w.inverse_binary[m,k]+F[k]*MW[m]*
+                    (w.inverse_binary[m,k]-sm/other)/other : (active ? sm/other : 0.0)
+                -D^2*denom_derivative
+            else
+                (pair ? (MW[m]/mass-D*w.inverse_binary[m,k])/s : 0.0)-D*MW[m]/mass
+            end
+            weight=basis===:mass ? meanMW : MW[k]
+            dD[k,m]=P/(R*T)*weight*derivative
+        end
+    end
+    @inbounds for m in 1:n
+        active=X[m]>=1e-20 || iszero(X[m])
+        active || (dmu[m]=0.0)
+        dlambda[m]=active ? (w.conductivity[m]-1/(harmonic^2*w.conductivity[m]))/2 : 0.0
+    end
+    return nothing
+end

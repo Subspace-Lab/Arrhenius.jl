@@ -99,5 +99,6 @@ include("SignedEquilibrium.jl")
     include("PremixedCounterflowFlames.jl")
     include("CatalyticFlames.jl")
     include("CounterflowContinuation.jl")
+    include("CounterflowSensitivity.jl")
     include("Precision.jl")
 end

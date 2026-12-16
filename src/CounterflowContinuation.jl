@@ -50,6 +50,24 @@ function _continuation_factor!(w, bw, n)
     return nothing
 end
 
+function _continuation_factor!(w::_BlockCounterflowWorkspace,bw,n)
+    a = w.blocks
+    for shifted in (false,true)
+        shift = 0.0
+        if shifted
+            scale = maximum(maximum(abs,block) for blocks in (a.L,a.D,a.U) for block in blocks)
+            shift = sqrt(eps(Float64)) * (iszero(scale) ? 1.0 : scale)
+        end
+        try
+            _factor_blocks!(a,shift)
+            return w.pivots,shifted
+        catch err
+            (err isa SingularException || (err isa LAPACKException && err.info > 0)) || rethrow()
+        end
+    end
+    return nothing
+end
+
 function _banded_matvec!(y, ab, kl, ku, x)
     fill!(y, 0)
     diag = kl + ku + 1
@@ -68,39 +86,43 @@ end
 
 """Solve [A b; c' d] [x; dp] = [f; g] by deflating one small singular value."""
 function _bordered_solve_chan_dbe!(x, ab, lu_band, piv, kl, ku, f, b, c, d, g, work)
-    (; phi, psi, w1, w2, product, residual, solves) = work
-    solves[] = 0
     function solve_band!(trans, v)
-        solves[] += 1
+        work.solves[] += 1
         LAPACK.gbtrs!(trans, kl, ku, length(v), lu_band, piv, v)
     end
+    product!(y, v) = _banded_matvec!(y, ab, kl, ku, v)
+    return _bordered_dbe_kernel!(x, solve_band!, product!, f, b, c, d, g, work)
+end
 
+function _bordered_dbe_kernel!(x, solve!, product!, f, b, c, d, g, work)
+    (; phi, psi, w1, w2, product, residual, solves) = work
+    solves[] = 0
     # At a simple fold, c has a nonzero projection onto the right null vector.
     copyto!(phi, c)
     iszero(norm(phi, Inf)) && fill!(phi, 1.0)
     normalize!(phi)
     for _ in 1:2
         copyto!(psi, phi)
-        solve_band!('T', psi)
+        solve!('T', psi)
         normalize!(psi)
         copyto!(phi, psi)
-        solve_band!('N', phi)
+        solve!('N', phi)
         normalize!(phi)
     end
 
     function solve_deflated!(v, rhs)
         along_left = dot(psi, rhs)
         @. v = rhs - along_left * psi
-        solve_band!('N', v)
+        solve!('N', v)
         along_right = dot(phi, v)
         @. v -= along_right * phi
     end
     solve_deflated!(w2, b)
-    _banded_matvec!(product, ab, kl, ku, w2)
+    product!(product, w2)
     @. product = b - product
     a12 = dot(psi, product)
     a22 = d - dot(c, w2)
-    _banded_matvec!(product, ab, kl, ku, phi)
+    product!(product, phi)
     a11, a21 = dot(psi, product), dot(c, phi)
 
     # Factor the exact 2-by-2 border with partial pivoting, once for both RHSs.
@@ -120,7 +142,7 @@ function _bordered_solve_chan_dbe!(x, ab, lu_band, piv, kl, ku, f, b, c, d, g, w
     rhs_norm = max(norm(f, Inf), abs(g))
     for pass in 1:2
         solve_deflated!(w1, residual)
-        _banded_matvec!(product, ab, kl, ku, w1)
+        product!(product, w1)
         @. product = residual - product
         h1, h2 = dot(psi, product), border_rhs - dot(c, w1)
         if swap_rows
@@ -134,7 +156,7 @@ function _bordered_solve_chan_dbe!(x, ab, lu_band, piv, kl, ku, f, b, c, d, g, w
             return dp + delta
         end
         dp = delta
-        _banded_matvec!(product, ab, kl, ku, w1)
+        product!(product, w1)
         @. residual = f - product - b * dp
         border_rhs = g - dot(c, w1) - d * dp
         copyto!(x, w1)
@@ -619,8 +641,13 @@ end
 
 function _continuation_deflated_step!(s, work, w, piv, bw, fvec, cp, g)
     s.deflated_solves += 1
+    function solve!(trans,v)
+        work.dbe.solves[] += 1
+        _counterflow_backsolve!(w,piv,trans,v)
+    end
+    product!(y,v) = _counterflow_product!(y,w,'N',v)
     try
-        return _bordered_solve_chan_dbe!(work.rhs, w.jacobian, w.band, piv, bw, bw,
+        return _bordered_dbe_kernel!(work.rhs, solve!, product!,
             fvec, vec(work.fp), vec(work.cu), cp, g, work.dbe)
     finally
         s.linear_solves += work.dbe.solves[]
@@ -629,12 +656,11 @@ end
 
 function _continuation_newton_step!(s, work, w, piv, shifted, bw, cp, g)
     (; r, fp, rhs, z, cu) = work
-    n = length(r)
     if !shifted
         rhs .= .-vec(r)
         copyto!(z, vec(fp))
-        LinearAlgebra.LAPACK.gbtrs!('N', bw, bw, n, w.band, piv, rhs)
-        LinearAlgebra.LAPACK.gbtrs!('N', bw, bw, n, w.band, piv, z)
+        _counterflow_backsolve!(w,piv,'N',rhs)
+        _counterflow_backsolve!(w,piv,'N',z)
         s.linear_solves += 2
         cz = dot(vec(cu), z)
         denom = cp-cz
@@ -677,7 +703,7 @@ function _continuation_build!(jac, f, w, s, u, p, r, bw, analytic, jacobian_age)
     _counterflow_jacobian!(f, u, w, r; analytic)
     s.jacobian_evals += 1
     factor = _continuation_factor_cache!(jac, w, bw, u, p, jacobian_age)
-    _counterflow_residual_scales!(w.scratch.residual_scales, w.jacobian, u, bw)
+    _counterflow_residual_scales!(w.scratch.residual_scales, _counterflow_raw(w), u, bw)
     jac.scales_valid = true
     return factor
 end
@@ -794,7 +820,7 @@ function _continuation_tangent!(f, w, work, s, u, p, parameter, weights, qscale;
         piv, shifted = factor
         _continuation_fp!(fp, r, f, w, u, p, parameter, fluxbase)
         copyto!(z, vec(fp))
-        LinearAlgebra.LAPACK.gbtrs!('N', bw, bw, length(u), w.band, piv, z)
+        _counterflow_backsolve!(w,piv,'N',z)
         s.linear_solves += 1
         tp = Float64(direction)
         if shifted || !all(isfinite,z) || norm(z,Inf) > 1e8*max(1.0,norm(fp,Inf))
@@ -931,10 +957,15 @@ function _continuation_project!(f, old_workspace, stats, p, tu, tp, parameter, q
     nt = _continuation_norm(tu, tp, weights, qs)
     tu ./= nt
     tp /= nt
-    # A pass can insert and prune the same number of nodes. Keep the old
-    # workspace and its factorization intact until the new mesh is certified.
-    w = _counterflow_workspace(f)
-    w === old_workspace && (w = CounterflowWorkspace(f))
+    # A pass can insert and prune the same number of nodes. The banded path
+    # preserves the old factors. The compact path recycles its large blocks.
+    if old_workspace.blocks isa _CounterflowBlocks
+        a = _resize_blocks!(old_workspace.blocks,length(f.grid))
+        w = _counterflow_workspace_with_blocks(_continuation_base(f),a)
+    else
+        w = _counterflow_workspace(f)
+        w === old_workspace && (w = CounterflowWorkspace(f))
+    end
     work = _continuation_workspace(u)
     jac = _ContinuationJacobian(nothing, w.pivots, false, false, 0, false)
     corrected = _continuation_correct!(f, w, work, stats, jac, u, p, tu, tp,
@@ -978,7 +1009,7 @@ function _continuation_regrid!(f, stats, point, parameter, ss, regrid_passes, cr
     b = _continuation_base(f)
     regridded = false
     for _ in 1:regrid_passes
-        u, p, _, tu, tp, w, _, _, _, qs = point
+        u, p, _, tu, tp, w, _, old_jac, _, qs = point
         saved_grid, saved_state, saved_anchor = copy(b.grid), copy(u), b.anchor
         mf, mo, ctrl = b.fuel_mass_flux, b.oxidizer_mass_flux, b.control_points
         _refine_flame!(b; criteria...) || break
@@ -990,6 +1021,14 @@ function _continuation_regrid!(f, stats, point, parameter, ss, regrid_passes, cr
             b.fuel_mass_flux, b.oxidizer_mass_flux, b.control_points = mf, mo, ctrl
             _invalidate_counterflow_jacobian!(b)
             _continuation_set_parameter!(f, parameter, p, fluxbase)
+            if w.blocks isa _CounterflowBlocks
+                # The trial mesh reused the old blocks. Rebuild its factors on
+                # the restored mesh before another inverse solve is attempted.
+                _resize_blocks!(w.blocks,length(saved_grid))
+                old_jac.valid = false
+                old_jac.scales_valid = false
+                old_jac.reference = nothing
+            end
             stats.regrid_failures += 1
             return point, regridded, true
         end
@@ -1019,6 +1058,8 @@ _continuation_step_size(step, mind, maxd, target, nit) =
     pseudo_arclength!(f; parameter, steps=40, ds=0.05, tolerance=1e-8, residual_norm=:auto, ...)
 
 Trace or restart a counterflow branch with a bordered Newton corrector.
+Pass `linear_solver=:block_tridiagonal` for compact storage on large mechanisms.
+The default is `:banded`.
 The grid stays fixed by default. With `refine_grid=true`, check the grid every
 `regrid_interval=1` accepted steps and make up to `regrid_passes=1` passes
 (range 1–4). Each changed grid gets a zero-arclength bordered correction.
@@ -1043,7 +1084,8 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
         steps_after_turning_point::Int=0, min_temperature::Union{Nothing,Real}=nothing,
         parameter_bounds::Union{Nothing,Tuple{Real,Real}}=nothing,
         refine_grid::Bool=false, ratio=4., slope=.1, curve=.2, prune=.05, max_points=1200,
-        regrid_interval::Int=1, regrid_passes::Int=1)
+        regrid_interval::Int=1, regrid_passes::Int=1,linear_solver::Symbol=:banded)
+    _check_counterflow_linear_solver(linear_solver)
     (f isa CounterflowDiffusionFlame || f isa CounterflowPremixedFlame || f isa CounterflowTwinPremixedFlame) ||
         throw(ArgumentError("pseudo-arclength is implemented for diffusion, opposed premixed, and twin premixed flames"))
     _has_one_point_control(f) && throw(ArgumentError("disable one-point control before pseudo-arclength continuation"))
@@ -1088,7 +1130,8 @@ function pseudo_arclength!(f;parameter=nothing,restart=nothing,steps=40,ds=nothi
     maxd=Float64(isnothing(max_ds) ? (isnothing(saved) ? 10step : saved.max_ds) : max_ds)
     isfinite(step) && 0<mind<=step<=maxd || throw(ArgumentError("require 0<min_ds<=ds<=max_ds"))
     weights = _continuation_weights!(Vector{Float64}(undef, size(u0,1)), u0, ss)
-    w = _counterflow_workspace(f)
+    linear_solver === :block_tridiagonal && _release_counterflow_workspace!(b)
+    w = linear_solver === :banded ? _counterflow_workspace(f) : CounterflowWorkspace(b;linear_solver)
     work = _continuation_workspace(u0)
     jac = _ContinuationJacobian(nothing, w.pivots, false, false, 0, false)
     stats = _ContinuationStats(termination_reason=:error)
