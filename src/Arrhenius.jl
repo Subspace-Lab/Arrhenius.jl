@@ -42,7 +42,7 @@ include("SignedEquilibrium.jl")
             SurfaceWorkspace, surface_rates!, surface_rates, surface_rhs, surface_problem,
             solve_surface, CoverageThermoModel, coverage_thermo!, coverage_thermo,
             ReactorSurface, CatalyticNetwork, catalytic_state, catalytic_rhs, catalytic_problem,
-            solve_catalytic, catalytic_diagnostics
+            solve_catalytic, catalytic_diagnostics, _GAS_ATOMIC_WEIGHTS
         import ..Arrhenius: reactor_state, reactor_rhs, reactor_jacobian!, reactor_problem,
             reactor_properties, solve_reactor, _ReversibleRatePlan, _nasa7_coefficients,
             _extended_thermo, _reactor_composition, _rate_factors!, _mass_action!, Reaction

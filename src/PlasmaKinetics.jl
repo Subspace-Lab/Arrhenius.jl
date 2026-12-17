@@ -21,6 +21,8 @@ end
 
 Read an ideal plasma mechanism directly from Cantera-style YAML.
 Imported species files are searched beside the mechanism and in `data_paths`.
+Atomic weights default to the gas mechanism table. Pass `atomic_weights` to
+add or override elements for this mechanism only. The electron mass (`E`) is fixed.
 Supports isotropic rates and Boltzmann two-term distributions. Boltzmann phases
 also support imported gas thermodynamics, reversible Arrhenius reactions, falloff
 and Chebyshev rates. Reaction orders are nonnegative integers. Rates use
