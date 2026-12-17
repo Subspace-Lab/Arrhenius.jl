@@ -33,7 +33,18 @@ include("SignedEquilibrium.jl")
     include("CondensedEquilibrium.jl")
     include("CoverageDependentThermo.jl")
 
+    include("FiniteVolumes.jl")
+    using .FiniteVolumes: AxisymmetricGrid, FluxBoundary, ValueBoundary, RobinBoundary,
+        transport_operator, solve_transport, transport_fluxes, _sg_coefficients
+    export AxisymmetricGrid, FluxBoundary, ValueBoundary, RobinBoundary
+    export transport_operator, solve_transport, transport_fluxes
+
     module Plasma
+        using ..FiniteVolumes: AxisymmetricGrid, FluxBoundary, ValueBoundary, RobinBoundary,
+            transport_operator, solve_transport, transport_fluxes, _sg_coefficients
+        export AxisymmetricGrid, FluxBoundary, ValueBoundary, RobinBoundary
+        export transport_operator, solve_transport, transport_fluxes
+
         using YAML
         using LinearAlgebra
         using SparseArrays
@@ -72,7 +83,7 @@ include("SignedEquilibrium.jl")
         plasma_thermodynamics, set_plasma_enthalpy!, PlasmaEnergyReactor, PlasmaEnergyRHS,
         ElectronCollisionKind, ElectronCollision, EffectiveCollision, ElasticCollision,
         ExcitationCollision, IonizationCollision, AttachmentCollision, EEDFWorkspace,
-        _eedf_simpson, _integral_pq, _sg_coefficients, _add_collision_pq!, _eedf_norm,
+        _eedf_simpson, _integral_pq, _add_collision_pq!, _eedf_norm,
         _plasma_import, _plasma_species, _EEDF_BOLTZMANN, _assemble_operator!, _maxwellian,
         _plasma_chebyshev_rate
     export EEDFModel, EEDFState, TwoTermOptions, EEDFResult, read_eedf_model, solve_eedf

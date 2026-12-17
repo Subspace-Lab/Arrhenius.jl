@@ -20,6 +20,23 @@ The repository examples are executable entry points. Some require prepared mecha
 - [Inert-wall impinging flame](https://github.com/DENG-MIT/Arrhenius.jl/blob/main/example/flames/counterflow_stagnation.jl) and [catalytic impinging flame](https://github.com/DENG-MIT/Arrhenius.jl/blob/main/example/flames/catalytic_combustion.jl).
 - [Initial guess and restart workflow](https://github.com/DENG-MIT/Arrhenius.jl/blob/main/example/flames/flame_initial_guess.jl) and [ionized flames](https://github.com/DENG-MIT/Arrhenius.jl/blob/main/example/flames/source_ion_flame_sequence.jl).
 
+## Axisymmetric transport examples
+
+Both examples use the same [finite-volume operator](@ref axisymmetric-transport).
+They passed their conservation checks with Julia 1.13.5 and JFVTool.jl 1.0.0.
+This version of JFVTool requires Julia 1.10 or later.
+
+- [Axisymmetric ion transport](@ref) computes a radial wafer flux profile and checks the ion balance with a prescribed source.
+- The hydrogen–air coflow example transports the Bilger mixture fraction in a
+  prescribed velocity field. It checks scalar conservation across each section
+  and locates the stoichiometric mixture. The mixing calculation omits chemical
+  reactions, so the reported radius alone cannot determine flame location.
+
+~~~sh
+julia --project=. example/transport/axisymmetric_ions.jl
+julia --project=. example/transport/coflow_mixture_fraction.jl
+~~~
+
 ## Thermodynamics, transport, and chemistry
 
 - [Thermodynamic calculations](https://github.com/DENG-MIT/Arrhenius.jl/tree/main/example/thermodynamics): equilibrium, sound speeds, stream mixing, and nozzles.
