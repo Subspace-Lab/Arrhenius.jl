@@ -1,9 +1,8 @@
 const _PLASMA_NA = 6.02214076e26
 const _PLASMA_ME = 9.1093837015e-31
 const _PLASMA_QE = 1.602176634e-19
-const _PLASMA_AW = Dict{String,Float64}(
-    "H"=>1.008, "He"=>4.002602, "C"=>12.011, "N"=>14.007,
-    "O"=>15.999, "Ar"=>39.95, "E"=>_PLASMA_ME*_PLASMA_NA)
+# Keep the legacy plasma table independent of the mutable gas defaults.
+const _PLASMA_AW = copy(_GAS_ATOMIC_WEIGHTS)
 
 _plasma_error(s) = throw(ArgumentError(s))
 function _plasma_float(x, what)

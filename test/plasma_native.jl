@@ -144,4 +144,55 @@ end
         @test solve_reactor(r,(0.,1e-6);integrator=(p;kwargs...)->length(p.u0))==6
     end
 end
+
+@testset "CF4 ionization and attachment with default atomic weights" begin
+    mktempdir() do directory
+        path = joinpath(directory, "cf4.yaml")
+        # Synthetic constant cross sections give a 2:1 ratio of progress rates.
+        write(path, """
+            phases:
+            - name: plasma
+              thermo: plasma
+              elements: [C, F, E]
+              species: [e, CF4, F, CF3+, CF3, F-]
+              reactions: [{reactions: all}]
+              state: {X: {CF4: 1.0, e: 0.001, CF3+: 0.001}}
+              electron-energy-distribution:
+                type: isotropic
+                shape-factor: 1
+                energy-levels: [0, 1, 2, 3, 4]
+            species:
+            - {name: e, composition: {E: 1}}
+            - {name: CF4, composition: {C: 1, F: 4}}
+            - {name: F, composition: {F: 1}}
+            - {name: CF3+, composition: {C: 1, F: 3, E: -1}}
+            - {name: CF3, composition: {C: 1, F: 3}}
+            - {name: F-, composition: {F: 1, E: 1}}
+            reactions:
+            - equation: e + CF4 => 2 e + F + CF3+
+              type: electron-collision-plasma
+              energy-levels: [0, 4]
+              cross-sections: [2.0e-20, 2.0e-20]
+            - equation: e + CF4 => CF3 + F-
+              type: electron-collision-plasma
+              energy-levels: [0, 4]
+              cross-sections: [1.0e-20, 1.0e-20]
+            """)
+        m = PlasmaMechanism(path)
+        c, f, me = 12.011, 18.998403163, 9.1093837015e-31 * 6.02214076e26
+        @test m.MW ≈ [me, c + 4f, f, c + 3f - me, c + 3f, f + me] rtol=1e-14
+        @test m.elemental_matrix * m.stoichiometry == zeros(3, 2)
+
+        rates = plasma_rates(PlasmaState(m))
+        ion, attach = rates.net_rates_of_progress
+        @test attach > 0
+        @test ion ≈ 2attach
+        @test rates.net_production_rates ≈ [ion - attach, -ion - attach, ion, ion, attach, attach]
+
+        custom = PlasmaMechanism(path; atomic_weights=Dict("F"=>20.0, "E"=>1.0))
+        @test custom.MW[[1, 2, 6]] ≈ [me, c + 80, 20 + me] rtol=1e-14
+        @test PlasmaMechanism(path).MW == m.MW
+        @test Arrhenius._GAS_ATOMIC_WEIGHTS["F"] == f
+    end
+end
 end
