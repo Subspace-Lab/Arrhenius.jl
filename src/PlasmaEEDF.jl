@@ -371,19 +371,6 @@ function _production_frequency(ws::EEDFWorkspace, f::Vector{Float64}, floor::Flo
     return nu
 end
 
-function _sg_coefficients(W::Float64, D::Float64, h::Float64)
-    z = W*h/D
-    isfinite(z) || throw(ErrorException("non-finite Scharfetter-Gummel Peclet number"))
-    if abs(z) < 1e-7
-        common = D/h
-        z2 = z*z
-        return common*(1 + z/2 + z2/12), -common*(1 - z/2 + z2/12)
-    end
-    a0 = W / (-expm1(-z))
-    a1 = W / (-expm1(z))
-    return a0, a1
-end
-
 function _assemble_operator!(ws::EEDFWorkspace, model::EEDFModel, state::EEDFState,
                              f::Vector{Float64}, floor::Float64)
     n = length(f)
