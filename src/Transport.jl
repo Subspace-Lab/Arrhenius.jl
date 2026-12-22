@@ -138,9 +138,10 @@ end
     end
 end
 
-@inline function _mixture_viscosity_species!(w, gas, k, logT, sqrtT)
+@inline function _mixture_viscosity_species!(w, gas, k, logT, sqrtT, mu_scale=nothing)
     @inbounds begin
         w.viscosity[k] = sqrtT * _transport_polynomial(gas.trans.species_viscosities_poly, k, logT)^2
+        isnothing(mu_scale) || (w.viscosity[k] *= mu_scale[k])
         w.root_viscosity[k] = sqrt(w.viscosity[k])
         w.inverse_root_viscosity[k] = inv(w.root_viscosity[k])
     end
@@ -153,13 +154,13 @@ end
 end
 
 # Wilke viscosity for callers with a valid transport state.
-function _mixture_viscosity!(w::TransportWorkspace, gas::Solution, T, X)
+function _mixture_viscosity!(w::TransportWorkspace, gas::Solution, T, X, mu_scale=nothing)
     n = gas.n_species
     _mixture_viscosity_weights!(w,gas,n)
     logT = log(T)
     sqrtT = sqrt(T)
     @inbounds for k in 1:n
-        _mixture_viscosity_species!(w,gas,k,logT,sqrtT)
+        _mixture_viscosity_species!(w,gas,k,logT,sqrtT,mu_scale)
         w.floored_mole_fraction[k] = max(X[k],1.0e-20)
     end
     viscosity = 0.0
@@ -176,15 +177,17 @@ end
 
 # Unchecked kernel for hot-loop callers that guarantee the public contract.
 function _mixture_transport!(w::TransportWorkspace, gas::Solution, P, T, X, basis::Symbol,
-        ::Val{viscosity_needed}=Val(true)) where {viscosity_needed}
+        ::Val{viscosity_needed}=Val(true), scales=nothing) where {viscosity_needed}
     n = gas.n_species
     viscosity_needed && _mixture_viscosity_weights!(w,gas,n)
     logT = log(T)
     sqrtT = sqrt(T)
     mass_fraction_weight,X_floor = w.weighted_mole_fraction,w.floored_mole_fraction
+    mu_scale = isnothing(scales) ? nothing : scales.mu
     @inbounds for k in 1:n
-        viscosity_needed && _mixture_viscosity_species!(w,gas,k,logT,sqrtT)
+        viscosity_needed && _mixture_viscosity_species!(w,gas,k,logT,sqrtT,mu_scale)
         w.conductivity[k] = sqrtT * _transport_polynomial(gas.trans.thermal_conductivity_poly, k, logT)
+        isnothing(scales) || (w.conductivity[k] *= scales.lambda[k])
         X_floor[k] = max(X[k], 1.0e-20)
         mass_fraction_weight[k] = X_floor[k]*gas.MW[k]
     end
@@ -238,9 +241,9 @@ export TransportWorkspace, mixture_transport!
 # Face composition derivatives of Wilke viscosity, mixture conductivity and
 # diffusion prefactors. Columns are with respect to X_m before normalization.
 # At fixed temperature each excluded-species sum changes by just one pair.
-function _mixture_composition_derivatives!(dmu,dlambda,dD,w,gas,P,T,X,meanMW,basis)
+function _mixture_composition_derivatives!(dmu,dlambda,dD,w,gas,P,T,X,meanMW,basis,scales=nothing)
     n=length(X); MW=gas.MW
-    _mixture_transport!(w,gas,P,T,X,basis)
+    _mixture_transport!(w,gas,P,T,X,basis,Val(true),scales)
     F=w.floored_mole_fraction; mass=dot(X,MW)
     harmonic=sum(F[k]/w.conductivity[k] for k in 1:n)
     phi=zeros(n)

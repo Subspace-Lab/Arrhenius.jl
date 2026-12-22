@@ -343,6 +343,21 @@ end
                 @test resumed[1].parameter_scale == curve[2].parameter_scale
                 if jacobian_age == 5
                     old = NPZ.npzread(checkpoint)
+                    v1 = repr((f.fuel_temperature,f.oxidizer_temperature,f.fuel_Y,f.oxidizer_Y,
+                        f.transport_model,f.soret_enabled,f.flux_gradient_basis,f.radiation_enabled,
+                        f.boundary_emissivities,f.fixed_temperature))
+                    @test String(copy(old["boundary_signature_utf8"])) == v1
+                    scaled = deepcopy(f)
+                    n = gas.n_species
+                    set_transport!(scaled,:mixture_averaged;
+                        transport_scales=(D=ones(n),lambda=ones(n),mu=ones(n)))
+                    @test_throws ArgumentError restore_continuation_checkpoint!(scaled,checkpoint)
+                    scaled_path = joinpath(dir,"scaled.npz")
+                    save_continuation_checkpoint(scaled_path,scaled,curve[2];parameter=:inlet_flux_scale)
+                    restore_continuation_checkpoint!(scaled,scaled_path)
+                    @test scaled.state == curve[2].state
+                    scaled.transport_scales.mu[end] = 1.1
+                    @test_throws ArgumentError restore_continuation_checkpoint!(scaled,scaled_path)
                     for key in ("chord_state", "chord_parameter", "chord_age")
                         delete!(old, key)
                     end

@@ -191,10 +191,12 @@ velocity(f::AbstractPremixedCounterflow)=velocity(f.flow)
 spread_rate(f::AbstractPremixedCounterflow)=spread_rate(f.flow)
 pressure_curvature(f::AbstractPremixedCounterflow)=pressure_curvature(f.flow)
 
+_flame_transport_scales(f::AbstractPremixedCounterflow) = _flame_transport_scales(f.flow)
+
 function set_transport!(f::AbstractPremixedCounterflow,model;
         data=f.multicomponent_data,soret=false,
-        flux_gradient_basis=f.flux_gradient_basis)
-    set_transport!(f.flow,model;data,soret,flux_gradient_basis)
+        flux_gradient_basis=f.flux_gradient_basis,transport_scales=f.transport_scales)
+    set_transport!(f.flow,model;data,soret,flux_gradient_basis,transport_scales)
     return f
 end
 function density(f::AbstractPremixedCounterflow)

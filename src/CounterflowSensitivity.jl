@@ -151,7 +151,8 @@ function _esr_transpose!(y,w,x::Vector{BigFloat})
     return y
 end
 
-function _esr_bordered_adjoint!(solve!, transpose_product!, shifted, fp, cu, cp, target)
+function _esr_bordered_adjoint!(solve!, transpose_product!, shifted, fp, cu, cp, target;
+                                phi_p_out::Union{Nothing,Ref}=nothing)
     tol = 1e-10 * max(target, 1.0)
     phi = similar(cu)
     residual = similar(cu)
@@ -169,7 +170,10 @@ function _esr_bordered_adjoint!(solve!, transpose_product!, shifted, fp, cu, cp,
             phi_p = target/denom
             phi .*= -phi_p
             err = residual_norm(phi_p)
-            err <= tol && return phi, err, false
+            if err <= tol
+                isnothing(phi_p_out) || (phi_p_out[] = phi_p)
+                return phi, err, false
+            end
         end
     end
 
@@ -183,7 +187,10 @@ function _esr_bordered_adjoint!(solve!, transpose_product!, shifted, fp, cu, cp,
     phi_p = _bordered_dbe_kernel!(phi, solve_transposed!, transpose_product!,
         zeros(length(cu)), cu, fp, cp, target, work)
     err = residual_norm(phi_p)
-    err <= tol && return phi, err, true
+    if err <= tol
+        isnothing(phi_p_out) || (phi_p_out[] = phi_p)
+        return phi, err, true
+    end
 
     # At atmospheric pressure some GRI chemistry columns have a Float64
     # cancellation floor above tol, including in the rounded solution itself.
@@ -196,7 +203,10 @@ function _esr_bordered_adjoint!(solve!, transpose_product!, shifted, fp, cu, cp,
         @. defect = -(defect + cu * accurate_p)
         border = target - dot(fp, accurate_phi) - cp*accurate_p
         err = Float64(max(norm(defect, Inf), abs(border)))
-        err <= tol && return accurate_phi, err, true
+        if err <= tol
+            isnothing(phi_p_out) || (phi_p_out[] = accurate_p)
+            return accurate_phi, err, true
+        end
         iteration == 3 && break
         delta_p = _bordered_dbe_kernel!(phi, solve_transposed!, transpose_product!,
             Float64.(defect), cu, fp, cp, Float64(border), work)
@@ -209,7 +219,7 @@ end
 """
     extinction_strain_rate_sensitivities(f, point; parameter=:inlet_flux_scale,
         constraint=:arclength, solver=:auto, update_transport=true,
-        falloff_mode=:overall, fluxbase=nothing, timing=nothing)
+        falloff_mode=:overall, fluxbase=nothing, timing=nothing, adjoint_out=nothing)
 
 Return one logarithmic sensitivity of inlet strain rate per reaction in an
 uncontrolled counterflow diffusion flame. At fixed inlet densities and geometry
@@ -229,13 +239,23 @@ divided by `point.parameter`. When analyzing an earlier point of a curve, pass
 the flame are preserved. `:auto` uses block storage for 64 or more equations
 per node. Set `timing=Ref{Any}()` to receive timings in seconds and the maximum
 absolute residual of the two bordered equations.
+
+Set `adjoint_out=Ref{Any}()` to also receive a named tuple with the bordered
+adjoint `phi_u`, `phi_p` (both retain `BigFloat` precision after refinement),
+the border `fp`, `cu`, `cp`, and `p_ext`, `fluxbase`, `target`, `constraint`,
+`bordered_residual` and `used_dbe`. The matrices are independent copies in
+the layout of `point.state`. With columns flattened, the adjoint satisfies
+`J' * phi_u + cu * phi_p = 0` and `fp' * phi_u + cp * phi_p = target = 1/p`.
+For a parameter θ that leaves the inlets, geometry, grid and section fixed,
+`-dot(phi_u, ∂F/∂θ)` gives the derivative of log inlet strain rate.
 """
 function extinction_strain_rate_sensitivities(
         f::CounterflowDiffusionFlame, point::CounterflowContinuationPoint;
         parameter::Symbol=:inlet_flux_scale, constraint::Symbol=:arclength,
         solver::Symbol=:auto, update_transport::Bool=true, falloff_mode::Symbol=:overall,
         fluxbase::Union{Nothing,Tuple{Float64,Float64}}=nothing,
-        timing::Union{Nothing,Ref}=nothing)
+        timing::Union{Nothing,Ref}=nothing,
+        adjoint_out::Union{Nothing,Ref}=nothing)
     start = time_ns()
     _has_control(f) && throw(ArgumentError("extinction sensitivity requires an uncontrolled flame"))
     parameter === :inlet_flux_scale || throw(ArgumentError("expected parameter=:inlet_flux_scale"))
@@ -270,8 +290,9 @@ function extinction_strain_rate_sensitivities(
         solve_start = time_ns()
         solve!(trans, v) = _counterflow_backsolve!(w, piv, trans, v)
         transpose_product!(y, x) = _esr_transpose!(y, w, x)
+        phi_p_ref = isnothing(adjoint_out) ? nothing : Ref{Any}(nothing)
         phi, bordered_residual, used_dbe = _esr_bordered_adjoint!(solve!, transpose_product!,
-            shifted, vec(fp), vec(cu), cp, inv(p))
+            shifted, vec(fp), vec(cu), cp, inv(p); phi_p_out=phi_p_ref)
         proj_start = time_ns()
         sensitivities = _esr_projection(f, u, w, reshape(phi, B, N), falloff_mode)
         stop = time_ns()
@@ -280,6 +301,11 @@ function extinction_strain_rate_sensitivities(
                 solve_s=(proj_start-solve_start)*1e-9, proj_s=(stop-proj_start)*1e-9,
                 total_s=(stop-start)*1e-9, bordered_residual, solver=method, n_grid=N,
                 n_eq=B, n_reactions=length(sensitivities), used_dbe)
+        end
+        if !isnothing(adjoint_out)
+            adjoint_out[] = (; phi_u=copy(reshape(phi, B, N)), phi_p=phi_p_ref[],
+                fp=copy(fp), cu=copy(cu), cp=Float64(cp), p_ext=Float64(p),
+                fluxbase=base, target=inv(p), constraint, bordered_residual, used_dbe)
         end
         return sensitivities
     finally

@@ -467,12 +467,14 @@ end
 
 @inline _flame_property_stats(w::FlameWorkspace,f::Union{FreeFlame,BurnerFlame}) = w.stats[]
 @inline _flame_property_stats(w,f) = nothing
+_flame_transport_scales(f) = nothing
 
 function _flame_properties!(w,f,u; update_transport=true,nodes=eachindex(f.grid),freeze_source=false,
         viscosity=nothing,faces=1:length(f.grid)-1,probe=false,reuse_thermo=false)
     gas, n, N = f.gas, f.gas.n_species, length(f.grid)
     conservative = _conservative_flame(f)
     stats = _flame_property_stats(w,f)
+    scales = _flame_transport_scales(f)
     @inbounds for j in nodes
         if stats !== nothing
             stats.property_nodes += 1
@@ -546,21 +548,22 @@ function _flame_properties!(w,f,u; update_transport=true,nodes=eachindex(f.grid)
                 end
             else
                 mu, w.conductivity[j] = _mixture_transport!(w.transport,gas,f.pressure,Tmid,w.xmid,
-                    f.flux_gradient_basis,Val(viscosity !== nothing))
+                    f.flux_gradient_basis,Val(viscosity !== nothing),scales)
                 viscosity === nothing || (viscosity[j] = mu)
                 pRTm = f.pressure/(R*Tmid)
                 pmRTm = f.pressure*meanMW/(R*Tmid)
                 for k in 1:n
                     weight = f.flux_gradient_basis == :mass ? meanMW : gas.MW[k]
-                    w.diffusion_prefactor[k,j] = pRTm*weight*w.transport.diffusion[k]
+                    D = w.transport.diffusion[k]
+                    isnothing(scales) || (D *= scales.D[k])
+                    w.diffusion_prefactor[k,j] = pRTm*weight*D
                     if conservative
-                        w.conservative.density_diffusion[k,j] =
-                            pmRTm*w.transport.diffusion[k]
+                        w.conservative.density_diffusion[k,j] = pmRTm*D
                     end
                 end
                 if f.soret_enabled
-                    w.thermal_diffusion[:,j] .= mixture_thermal_diffusion!(w.mixture_thermal,
-                        f.multicomponent_data,f.pressure,Tmid,w.xmid)
+                    w.thermal_diffusion[:,j] .= _mixture_thermal_diffusion!(w.mixture_thermal,
+                        f.multicomponent_data,f.pressure,Tmid,w.xmid,isnothing(scales) ? nothing : scales.mu)
                 end
             end
         end

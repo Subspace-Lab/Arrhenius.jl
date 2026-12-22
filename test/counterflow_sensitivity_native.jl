@@ -1,4 +1,4 @@
-using Test, Arrhenius, LinearAlgebra
+using Test, Arrhenius, LinearAlgebra, SparseArrays
 
 function _native_esr_flame(mechanism)
     gas = CreateSolution(joinpath(@__DIR__, "..", "mechanism", mechanism * ".yaml"))
@@ -178,6 +178,46 @@ function _native_esr_deflated_fold(f, point, constraints)
     end
 end
 
+# Check both equations against a separately assembled Jacobian in the
+# returned precision. Accumulate each column in row order as in the band solve.
+function _native_esr_border_error(J, adj, phi_u=adj.phi_u)
+    phi = vec(phi_u)
+    err = abs(dot(vec(adj.fp), phi) + adj.cp * adj.phi_p - adj.target)
+    for j in axes(J, 2)
+        value = zero(eltype(phi))
+        for i in nzrange(J, j)
+            value += nonzeros(J)[i] * phi[rowvals(J)[i]]
+        end
+        err = max(err, abs(value + adj.cu[j] * adj.phi_p))
+    end
+    return err
+end
+
+function _native_esr_check_refinement(f, point, J)
+    # Keep the stiff GRI state but set the section's parameter component
+    # exactly to zero. The scalar adjoint drops out of the border equation.
+    fields = map(fieldnames(typeof(point))) do name
+        name === :tangent_parameter ? 0. : getfield(point, name)
+    end
+    section = CounterflowContinuationPoint(fields...)
+    adjoint_out = Ref{Any}()
+    for solver in (:banded, :block_tridiagonal), constraint in (:arclength, :reduced_q)
+        extinction_strain_rate_sensitivities(f, section; fluxbase=point.inlet_flux_base,
+            solver, constraint, adjoint_out)
+        adj = adjoint_out[]
+        @test iszero(adj.cp) && adj.used_dbe
+        @test eltype(adj.phi_u) === BigFloat
+        @test adj.phi_p isa BigFloat
+        tol = 1e-10 * max(adj.target, 1.)
+        refined = _native_esr_border_error(J, adj)
+        # Isolate rounding of the solution from rounding of the product.
+        rounded = _native_esr_border_error(J, adj, BigFloat.(Float64.(adj.phi_u)))
+        @info "Native ESR zero-cp refinement" solver constraint refined=Float64(refined) rounded=Float64(rounded) tol
+        @test adj.bordered_residual <= tol
+        @test refined <= tol < rounded
+    end
+end
+
 function _native_esr_check_point(f, point; falloff=false, mutations=false)
     base = point.inlet_flux_base
     local_flame = _native_esr_set_point!(deepcopy(f), point)
@@ -201,6 +241,7 @@ function _native_esr_check_point(f, point; falloff=false, mutations=false)
 
     residual = counterflow_residual!(similar(u), local_flame, u, workspace)
     J = _native_esr_jacobian(local_flame, u, workspace, residual)
+    sparse_J = sparse(J)
     rhs = _native_esr_rhs(local_flame, u, workspace)
     rhs_high = falloff ? _native_esr_rhs(local_flame, u, workspace; high_pressure=true) : nothing
     timing = Ref{Any}()
@@ -209,9 +250,27 @@ function _native_esr_check_point(f, point; falloff=false, mutations=false)
     for (ic, constraint) in pairs(constraints)
         sensitivities(solver; kwargs...) = extinction_strain_rate_sensitivities(f, point;
             fluxbase=base, solver, constraint, kwargs...)
-        band = sensitivities(:banded; timing)
+        adjoint_out = Ref{Any}()
+        function check_adjoint(solver)
+            S = sensitivities(solver; timing, adjoint_out)
+            adj = adjoint_out[]
+            @test S isa Vector{Float64}
+            @test adj.phi_u isa Matrix{typeof(adj.phi_p)}
+            @test size(adj.phi_u) == size(u)
+            @test adj.fp == fp
+            @test (adj.cu, adj.cp) == Arrhenius._esr_constraint(point, constraint)
+            @test adj.p_ext == point.parameter && adj.target == inv(point.parameter)
+            @test adj.fluxbase == base && adj.constraint == constraint
+            @test adj.bordered_residual == timing[].bordered_residual
+            @test adj.used_dbe == timing[].used_dbe
+            err = _native_esr_border_error(sparse_J, adj)
+            @info "Native ESR exported adjoint" solver constraint residual=Float64(err)
+            @test err <= 1e-10 * max(adj.target, 1.)
+            return S
+        end
+        band = check_adjoint(:banded)
         band_timing = timing[]
-        block = sensitivities(:block_tridiagonal; timing)
+        block = check_adjoint(:block_tridiagonal)
         block_timing = timing[]
         expected = _native_esr_forward(J, fp_fd, point, rhs, constraint)
         forward_error = norm(band - expected, Inf)
@@ -249,6 +308,7 @@ function _native_esr_check_point(f, point; falloff=false, mutations=false)
             @test transport_error > 1e-4
         end
     end
+    return sparse_J
 end
 
 function _native_esr_check_restoration(f, point)
@@ -263,12 +323,18 @@ function _native_esr_check_restoration(f, point)
     @test snapshot() == original
     @test f.grid === grid && f.state === state
     @test Arrhenius._COUNTERFLOW_WORKSPACES[f] === w
-    # A typed timing sink rejects the diagnostic tuple after assembly and
-    # projection, exercising the finally block with the earlier point active.
-    @test_throws MethodError extinction_strain_rate_sensitivities(f, point;
-        fluxbase=base, timing=Ref(0))
+    adjoint_out = Ref{Any}()
+    with_adjoint = extinction_strain_rate_sensitivities(f, point; fluxbase=base, adjoint_out)
+    @test reinterpret(UInt64, with_adjoint) == reinterpret(UInt64, explicit)
     @test snapshot() == original
-    @test f.grid === grid && f.state === state
+    # A typed sink rejects its tuple while the earlier point is active.
+    for sink in ((; timing=Ref(0)), (; adjoint_out=Ref(0)))
+        @test_throws MethodError extinction_strain_rate_sensitivities(f, point;
+            fluxbase=base, sink...)
+        @test snapshot() == original
+        @test f.grid === grid && f.state === state
+        @test Arrhenius._COUNTERFLOW_WORKSPACES[f] === w
+    end
 
     at_point = _native_esr_set_point!(deepcopy(f), point)
     implicit = extinction_strain_rate_sensitivities(at_point, point)
@@ -327,27 +393,64 @@ function _native_esr_check_soret(gas)
     @test transport_error > 1e-4
 end
 
+function _native_esr_fold_fd(perturb!, seed, step)
+    fluxes = map((-step, step)) do delta
+        perturbed = deepcopy(seed)
+        perturb!(perturbed, delta)
+        solve!(perturbed; refine_grid=false, auto=false, max_time_steps=100)
+        localized = _native_esr_local_fold!(perturbed; ds=.001, steps=500)
+        @test abs(localized.point.tangent_parameter) < .01
+        localized.flux
+    end
+    return fluxes, log(fluxes[2] / fluxes[1]) / (2step)
+end
+
 function _native_esr_check_recontinuation(seed, fold)
     step = log(1.01)
     point = fold.point
     constraints = (:arclength, :reduced_q)
     adjoints = map(constraints) do constraint
-        extinction_strain_rate_sensitivities(seed, point; constraint, fluxbase=point.inlet_flux_base)
+        adjoint_out = Ref{Any}()
+        S = extinction_strain_rate_sensitivities(seed, point; constraint,
+            fluxbase=point.inlet_flux_base, adjoint_out)
+        (; S, phi_u=adjoint_out[].phi_u)
     end
-    dominant = sortperm(abs.(first(adjoints)); rev=true)[1:3]
+    dominant = sortperm(abs.(first(adjoints).S); rev=true)[1:3]
     for i in dominant
-        fluxes = map((-step, step)) do delta
-            perturbed = deepcopy(seed)
+        fluxes, finite_difference = _native_esr_fold_fd(seed, step) do perturbed, delta
             _native_esr_scale_rate!(perturbed.gas.reaction, i, exp(delta))
-            solve!(perturbed; refine_grid=false, auto=false, max_time_steps=100)
-            localized = _native_esr_local_fold!(perturbed; ds=.001, steps=500)
-            @test abs(localized.point.tangent_parameter) < .01
-            localized.flux
         end
-        finite_difference = log(fluxes[2] / fluxes[1]) / (2step)
         for (constraint, adjoint) in zip(constraints, adjoints)
-            relative_error = abs(adjoint[i] / finite_difference - 1)
-            @info "Native ESR recontinuation" reaction=i constraint fold_flux=fold.flux perturbed_fluxes=fluxes adjoint=adjoint[i] finite_difference relative_error
+            relative_error = abs(adjoint.S[i] / finite_difference - 1)
+            @info "Native ESR recontinuation" reaction=i constraint fold_flux=fold.flux perturbed_fluxes=fluxes adjoint=adjoint.S[i] finite_difference relative_error
+            @test relative_error < .02
+        end
+    end
+
+    # Differentiate F at fixed state, then independently locate a new fold
+    # on each side of the perturbation, starting on the burning branch.
+    n = seed.gas.n_species
+    u = point.state
+    probe = _native_esr_set_point!(deepcopy(seed), point)
+    # Use the strongest species response in each transport channel.
+    for (field, species) in ((:D, "O2"), (:lambda, "H2"), (:mu, "O2"))
+        k = findfirst(==(species), seed.gas.species_names)
+        function perturb!(f, delta)
+            scales = (D=ones(n), lambda=ones(n), mu=ones(n))
+            scales[field][k] = exp(delta)
+            set_transport!(f, :mixture_averaged; transport_scales=scales)
+        end
+        dh = 1e-5
+        residuals = map((-dh, dh)) do delta
+            perturb!(probe, delta)
+            counterflow_residual!(similar(u), probe, u, CounterflowWorkspace(probe))
+        end
+        dF = (residuals[2] - residuals[1]) / (2dh)
+        fluxes, fd = _native_esr_fold_fd(perturb!, seed, step)
+        for (constraint, adjoint) in zip(constraints, adjoints)
+            projection = -dot(adjoint.phi_u, dF)
+            relative_error = abs(projection / fd - 1)
+            @info "Native ESR transport recontinuation" field species constraint fluxes projection fd relative_error
             @test relative_error < .02
         end
     end
@@ -381,7 +484,8 @@ end
             f = _native_esr_flame("gri30")
             @test f.converged && maximum(temperature(f)) > 1200
             point = first(pseudo_arclength!(f; parameter=:inlet_flux_scale, steps=1, ds=.001))
-            _native_esr_check_point(f, point; falloff=true)
+            J = _native_esr_check_point(f, point; falloff=true)
+            _native_esr_check_refinement(f, point, J)
         end
         @testset "Deflated transpose at a singular state Jacobian" begin
             J = [0. 2. 0.; 0. 1. 0.; 0. 0. 3.]
@@ -391,13 +495,15 @@ end
                 return ldiv!(trans == 'N' ? shifted : transpose(shifted), v)
             end
             product!(y, x) = mul!(y, transpose(J), x)
+            phi_p = Ref{Float64}()
             phi, residual, used_dbe = Arrhenius._esr_bordered_adjoint!(solve_shifted!,
-                product!, true, fp, cu, cp, target)
+                product!, true, fp, cu, cp, target; phi_p_out=phi_p)
             expected = [transpose(J) cu; transpose(fp) cp] \ [0., 0., 0., target]
             @info "Native ESR singular bordered solve" residual
             @test used_dbe
             @test residual < 1e-10
             @test norm(phi - expected[1:end-1], Inf) < 1e-10
+            @test abs(phi_p[] - expected[end]) < 1e-10
         end
     finally
         BLAS.set_num_threads(threads)

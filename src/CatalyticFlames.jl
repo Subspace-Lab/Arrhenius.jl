@@ -75,11 +75,12 @@ end
 
 function set_transport!(f::CatalyticImpingingJet,model;
         data=f.multicomponent_data,soret=false,
-        flux_gradient_basis=f.flux_gradient_basis)
+        flux_gradient_basis=f.flux_gradient_basis,transport_scales=nothing)
     model_sym,basis_sym=_validate_counterflow_transport(f.gas,model,data,soret,flux_gradient_basis)
     model_sym==:mixture_averaged && !soret && basis_sym==:mole ||
         throw(ArgumentError("catalytic jet currently requires mixture-averaged mole-gradient transport without Soret"))
-    set_transport!(f.flow,model_sym;data,soret,flux_gradient_basis=basis_sym)
+    isnothing(transport_scales) || throw(ArgumentError("catalytic jet does not support transport_scales"))
+    set_transport!(f.flow,model_sym;data,soret,flux_gradient_basis=basis_sym,transport_scales)
     return f
 end
 
@@ -348,6 +349,7 @@ function solve!(f::CatalyticImpingingJet;refine_grid=true,ratio=10.,slope=.8,cur
     f.converged=false; timestep=Ref(Float64(initial_time_step))
     f.transport_model==:mixture_averaged && !f.soret_enabled && f.flux_gradient_basis==:mole ||
         throw(ArgumentError("catalytic jet currently requires mixture-averaged mole-gradient transport without Soret"))
+    isnothing(f.transport_scales) || throw(ArgumentError("catalytic jet does not support transport_scales"))
     if !isnothing(f.inlet_start)
         # A large inlet change can cross very stiff adsorption regimes. Use
         # composition continuation from the last native solution before mesh

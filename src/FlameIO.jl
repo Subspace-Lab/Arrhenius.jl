@@ -183,6 +183,11 @@ function save_flame(path::AbstractString, f::CounterflowDiffusionFlame; overwrit
             "soret"=>[Int(f.soret_enabled)], "dependent_species"=>[f.dependent_species], "anchor"=>[f.anchor],
             "radiation"=>[Int(f.radiation_enabled),f.boundary_emissivities...])
         isnothing(f.control_points) || (arrays["two_point_control"] = collect(f.control_points))
+        if !isnothing(f.transport_scales)
+            for (name,v) in pairs(f.transport_scales)
+                arrays["transport_scales_$name"] = v
+            end
+        end
         isempty(f.fixed_temperature) || (arrays["fixed_temperature"] = f.fixed_temperature)
         npzwrite(path,arrays)
     else
@@ -296,6 +301,15 @@ function _restore_flame_snapshot!(f::CounterflowDiffusionFlame, path::AbstractSt
     c = a["conditions"]
     size(c) == (5,) && all(isfinite,c) && c[1]>0 && 200<=c[2]<=6000 && 200<=c[3]<=6000 &&
         c[4]>0 && c[5]>0 || throw(ArgumentError("invalid counterflow snapshot inlet conditions"))
+    model = Symbol(text("transport_utf8"))
+    names = ("transport_scales_D","transport_scales_lambda","transport_scales_mu")
+    scales = if any(k->haskey(a,k),names)
+        all(k->haskey(a,k),names) || throw(ArgumentError("incomplete snapshot transport scales"))
+        _validate_counterflow_transport_scales(f.gas,model,
+            (D=a[names[1]],lambda=a[names[2]],mu=a[names[3]]))
+    else
+        nothing
+    end
     f.grid, f.state = z, u
     f.pressure, f.fuel_temperature, f.oxidizer_temperature, f.fuel_mass_flux, f.oxidizer_mass_flux = c
     f.fuel_Y, f.oxidizer_Y = a["fuel_Y"], a["oxidizer_Y"]
@@ -318,7 +332,8 @@ function _restore_flame_snapshot!(f::CounterflowDiffusionFlame, path::AbstractSt
         throw(ArgumentError("invalid snapshot anchor or dependent species"))
     f.anchor, f.dependent_species = Int(anchor), Int(dep)
 
-    f.transport_model, f.flux_gradient_basis = Symbol(text("transport_utf8")), Symbol(text("gradient_basis_utf8"))
+    f.transport_scales = scales
+    f.transport_model, f.flux_gradient_basis = model, Symbol(text("gradient_basis_utf8"))
     f.transport_model in (:mixture_averaged,:multicomponent) && f.flux_gradient_basis in (:mole,:mass) ||
         throw(ArgumentError("invalid snapshot transport settings"))
     soret = only(a["soret"])
