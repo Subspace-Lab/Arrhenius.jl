@@ -58,3 +58,28 @@ path shown above.
 set_transport!(flame, :mixture_averaged) selects mixture-averaged diffusion. :multicomponent requires MultiTransportData exported from the same mechanism. Set soret=true to include thermal diffusion; this also requires matching multicomponent data. For mixture-averaged transport, flux_gradient_basis=:mole or :mass chooses the gradient basis.
 
 Counterflow diffusion flames can enable optically thin radiation with set_radiation!. Radiation and transport options apply only to flame families that expose them.
+
+### Species multipliers for mixture-averaged counterflow
+
+For example, to increase the ordinary diffusivity of hydrogen by 5% in a
+counterflow flame containing H₂, use
+
+```julia
+n = flame.gas.n_species
+d = ones(n)
+d[findfirst(==("H2"), flame.gas.species_names)] = 1.05
+set_transport!(flame, :mixture_averaged;
+    transport_scales=(D=d, lambda=ones(n), mu=ones(n)))
+```
+
+Each vector must contain one positive finite multiplier per species in mechanism
+order. The flame copies all three vectors. `D` acts before mass-flux correction
+and leaves the Soret contribution unchanged. `lambda` and `mu` scale pure-species
+conductivity and viscosity before mixing. Viscosity also enters Soret diffusion.
+The multipliers persist when changing the gradient basis or enabling Soret.
+Use `transport_scales=nothing` to clear them or to switch to multicomponent
+transport. Catalytic jets do not support these multipliers.
+
+Counterflow diffusion flame snapshots save and restore the vectors. Restoring
+an unscaled snapshot clears any current multipliers. Continuation checkpoints
+require matching multipliers on the destination flame.

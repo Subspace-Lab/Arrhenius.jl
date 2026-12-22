@@ -13,7 +13,70 @@ using Arrhenius, Test, LinearAlgebra, NPZ
 
     function snapshot_transport(f)
         return (f.transport_model, f.soret_enabled, f.multicomponent_data,
-                f.flux_gradient_basis, f.converged)
+                f.flux_gradient_basis, f.transport_scales, f.converged)
+    end
+
+    n = gas.n_species
+    scales = (D=collect(range(.8,1.2;length=n)), lambda=fill(1.1,n), mu=fill(.9,n))
+    @testset "species transport scales and restart" begin
+        f = CounterflowDiffusionFlame(gas; fuel="H2:1", oxidizer="O2:1,AR:4",
+            mdot_fuel=.1, mdot_oxidizer=.5)
+        w = Arrhenius._counterflow_workspace(f)
+        w.jac_valid = f.converged = true
+        input = (mu=copy(scales.mu), D=copy(scales.D), lambda=copy(scales.lambda))
+        set_transport!(f, :mixture_averaged; transport_scales=input)
+        @test !f.converged && !w.jac_valid
+        for v in input
+            fill!(v,0)
+        end
+        @test f.transport_scales == scales
+        set_transport!(f, :mixture_averaged; data=mc, soret=true, flux_gradient_basis=:mass)
+        @test f.transport_scales == scales
+        for v in f.transport_scales
+            fingerprint = Arrhenius._counterflow_jacobian_fingerprint(f,true)
+            v[end] = nextfloat(v[end])
+            @test Arrhenius._counterflow_jacobian_fingerprint(f,true) != fingerprint
+            v[end] = prevfloat(v[end])
+        end
+        w.jac_valid = f.converged = true
+        before = snapshot_transport(f)
+        @test_throws ArgumentError set_transport!(f,:multicomponent;data=mc)
+        for bad in (values(scales), (;D=scales.D), merge(scales,(extra=1,)),
+                    (merge(scales,(mu=v,)) for v in (trues(n),ones(n-1),ones(n,1),
+                        fill("1",n),zeros(n),fill(-1,n),fill(Inf,n),fill(NaN,n)))...)
+            @test_throws ArgumentError set_transport!(f,:mixture_averaged;transport_scales=bad)
+        end
+        @test snapshot_transport(f) === before && w.jac_valid
+        mktempdir() do dir
+            path = joinpath(dir,"scaled.npz")
+            save_flame(path,f)
+            set_transport!(f,:multicomponent;data=mc,transport_scales=nothing)
+            @test isnothing(f.transport_scales) && f.transport_model === :multicomponent
+            restore_flame!(f,path)
+            @test f.transport_scales == scales && f.soret_enabled && f.flux_gradient_basis === :mass
+            original = ntuple(i->getfield(f,i),fieldcount(typeof(f)))
+            for corrupt in (a->delete!(a,"transport_scales_mu"),
+                            a->(a["transport_scales_lambda"][1]=NaN),
+                            a->(a["transport_scales_D"]=ones(n-1)),
+                            a->(a["transport_utf8"]=collect(codeunits("multicomponent"))))
+                a = npzread(path)
+                corrupt(a)
+                broken = joinpath(dir,"broken.npz")
+                npzwrite(broken,a)
+                @test_throws ArgumentError restore_flame!(f,broken)
+                @test ntuple(i->getfield(f,i),length(original)) === original
+            end
+            set_transport!(f,:mixture_averaged;transport_scales=nothing)
+            plain = joinpath(dir,"plain.npz")
+            save_flame(plain,f)
+            @test !any(startswith("transport_scales_"),keys(npzread(plain)))
+            set_transport!(f,:mixture_averaged;transport_scales=(mu=ones(n),D=1:n,lambda=ones(n)))
+            @test f.transport_scales.D == collect(1:n)
+            set_transport!(f,:mixture_averaged;transport_scales=(D=ones(n),lambda=ones(n),mu=ones(n)))
+            @test !isnothing(f.transport_scales)
+            restore_flame!(f,plain)
+            @test isnothing(f.transport_scales)
+        end
     end
 
     @testset "set_transport! diffusion and premixed counterflow validation and atomicity" begin
@@ -86,6 +149,9 @@ using Arrhenius, Test, LinearAlgebra, NPZ
             @test !wrapper.soret_enabled
             @test wrapper.multicomponent_data === nothing
             @test wrapper.flux_gradient_basis === :mass
+            set_transport!(wrapper,:mixture_averaged;transport_scales=scales)
+            @test Arrhenius._flame_transport_scales(wrapper) == scales
+            @test heat_release_rate(wrapper) == heat_release_rate(wrapper.flow)
         end
 
         # Verify wrapper Jacobian invalidation on a solved wrapper with cached workspace.
@@ -157,7 +223,11 @@ using Arrhenius, Test, LinearAlgebra, NPZ
                 @test err isa ArgumentError && err.msg == cat_msg
             end
             @test_throws ArgumentError set_transport!(cat, :unknown_model)
+            scale_error = ArgumentError("catalytic jet does not support transport_scales")
+            @test_throws scale_error set_transport!(cat,:mixture_averaged;transport_scales=scales)
             @test snapshot_transport(cat) == before
+            set_transport!(cat.flow,:mixture_averaged;transport_scales=scales)
+            @test_throws scale_error solve!(cat)
 
             @test set_transport!(cat, "mixture-averaged"; data=nothing, soret=false, flux_gradient_basis=:mole) === cat
             @test cat.transport_model === :mixture_averaged

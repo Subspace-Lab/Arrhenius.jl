@@ -28,7 +28,11 @@ mutable struct CounterflowDiffusionFlame{G<:Solution}
     control_points::Union{Nothing,NTuple{4,Float64}}
     # (z, T, mode, ratio, side) when one-point control is enabled.
     one_point_control::Union{Nothing,NamedTuple{(:z,:T,:mode,:ratio,:side),Tuple{Float64,Float64,Symbol,Float64,Symbol}}}
+    transport_scales::Union{Nothing,NamedTuple{(:D,:lambda,:mu),NTuple{3,Vector{Float64}}}}
 end
+
+CounterflowDiffusionFlame(args::Vararg{Any,22}) = CounterflowDiffusionFlame(args...,nothing)
+_flame_transport_scales(f::CounterflowDiffusionFlame) = f.transport_scales
 
 _has_two_point_control(f) = !isnothing(f.control_points)
 _has_one_point_control(f) = false
@@ -181,10 +185,28 @@ function _validate_counterflow_transport(gas::Solution,model,data,soret,flux_gra
     return model_sym,basis_sym
 end
 
+function _validate_counterflow_transport_scales(gas,model,s)
+    isnothing(s) && return nothing
+    model === :mixture_averaged ||
+        throw(ArgumentError("transport_scales requires mixture-averaged transport"))
+    s isa NamedTuple && length(s)==3 && all(k->haskey(s,k),(:D,:lambda,:mu)) ||
+        throw(ArgumentError("transport_scales must have exactly the fields D, lambda and mu"))
+    function validated(v)
+        v isa AbstractVector{<:Real} && length(v)==gas.n_species && !any(x->x isa Bool,v) ||
+            throw(ArgumentError("each transport scale must be a real vector in species order"))
+        values=Float64.(collect(v))
+        all(x->isfinite(x) && x>0,values) ||
+            throw(ArgumentError("transport scales must be finite and positive"))
+        return values
+    end
+    return (D=validated(s.D),lambda=validated(s.lambda),mu=validated(s.mu))
+end
+
 """
     set_transport!(flame::CounterflowDiffusionFlame, model;
                    data=flame.multicomponent_data, soret=false,
-                   flux_gradient_basis=flame.flux_gradient_basis)
+                   flux_gradient_basis=flame.flux_gradient_basis,
+                   transport_scales=flame.transport_scales)
 
 Select `:mixture_averaged` or `:multicomponent` transport, optional Soret
 thermal diffusion (`soret=true`), and `:mole` or `:mass` diffusion-flux
@@ -195,11 +217,22 @@ mole-basis transport). Multicomponent transport or Soret diffusion requires
 matching `MultiTransportData`. Invalid arguments leave `flame` unchanged. On
 success, invalidates cached Jacobians and retains the current solution for
 continuation.
+
+For mixture-averaged counterflow, pass `transport_scales=(D=d, lambda=l, mu=m)`
+with positive finite vectors in mechanism species order. The flame copies the
+vectors. `D` multiplies ordinary diffusivities before mass-flux correction and
+leaves Soret diffusion unchanged. `lambda` and `mu` multiply species conductivity
+and viscosity before mixing, including viscosity in the Soret model. Scales
+persist across basis and Soret changes. Pass `transport_scales=nothing` to
+clear them, including when switching to multicomponent transport. Catalytic
+jets do not support scaling.
 """
 function set_transport!(f::CounterflowDiffusionFlame,model;
         data=f.multicomponent_data,soret=false,
-        flux_gradient_basis=f.flux_gradient_basis)
+        flux_gradient_basis=f.flux_gradient_basis,transport_scales=f.transport_scales)
     model_sym,basis_sym=_validate_counterflow_transport(f.gas,model,data,soret,flux_gradient_basis)
+    scales=_validate_counterflow_transport_scales(f.gas,model_sym,transport_scales)
+    f.transport_scales=scales
     f.transport_model,f.soret_enabled,f.multicomponent_data=model_sym,soret,data
     f.flux_gradient_basis=basis_sym
     _invalidate_counterflow_jacobian!(f)
@@ -824,12 +857,15 @@ function _counterflow_jacobian_fingerprint(f,analytic)
     coords=isnothing(ctrl) ? nothing : (ctrl[1],ctrl[3])
     one=f.one_point_control
     one_key=isnothing(one) ? nothing : (one.z, one.mode, one.ratio)
+    scales=_flame_transport_scales(f)
+    scales_key=isnothing(scales) ? nothing : (_counterflow_values_hash(scales.D),
+        _counterflow_values_hash(scales.lambda),_counterflow_values_hash(scales.mu))
     # Radiative loss depends on both inlet temperatures at emitting boundaries.
     # Inlet mass fluxes enter the boundary residual only as right-hand sides.
     return hash((size(f.state),length(f.grid),_counterflow_values_hash(f.grid),
         f.pressure,f.fuel_temperature,f.oxidizer_temperature,
         f.transport_model,f.soret_enabled,f.flux_gradient_basis,
-        objectid(f.multicomponent_data),f.dependent_species,f.anchor,
+        objectid(f.multicomponent_data),scales_key,f.dependent_species,f.anchor,
         f.radiation_enabled,f.boundary_emissivities,isempty(f.fixed_temperature),
         _counterflow_values_hash(f.fixed_temperature),coords,one_key,analytic,objectid(f.gas),
         _counterflow_values_hash(f.fuel_Y),_counterflow_values_hash(f.oxidizer_Y)))
@@ -1079,6 +1115,7 @@ _counterflow_hybrid_chemistry(f)=(f isa CounterflowDiffusionFlame || f isa Abstr
 # coefficients already differentiate gradients, upwinding, density and cp.
 # Both endpoints contribute half of the same midpoint composition derivative.
 function _counterflow_mixture_face_jacobian!(A,f,u,w)
+    scales=_flame_transport_scales(f)
     p=w.properties; gas=f.gas; MW=gas.MW; n=length(MW); B,N=size(u)
     dflux=zeros(n,n); dmu=zeros(n); dlambda=zeros(n)
     thermal=f.soret_enabled ? (J=zeros(n,n),H=zeros(n,n),product=zeros(n,n)) : nothing
@@ -1089,7 +1126,7 @@ function _counterflow_mixture_face_jacobian!(A,f,u,w)
         meanMW=_flame_midpoint_composition!(p.ymid,p.xmid,@view(u[2:n+1,face]),
             @view(u[2:n+1,face+1]),MW,f.soret_enabled)
         _mixture_composition_derivatives!(dmu,dlambda,dflux,p.transport,gas,
-            f.pressure,T,p.xmid,meanMW,f.flux_gradient_basis)
+            f.pressure,T,p.xmid,meanMW,f.flux_gradient_basis,scales)
         # X_i = (Y_i/M_i)/sum(Y/M). The normalization derivative subtracts
         # J*X from every column. Signed midpoint Y is used for ordinary
         # transport, while the Soret model clips negative midpoint species.
@@ -1097,7 +1134,8 @@ function _counterflow_mixture_face_jacobian!(A,f,u,w)
         mul!(projected,dflux,p.xmid)
         if thermal!==nothing
             _mixture_soret_derivatives!(thermal.J,thermal.H,thermal.product,
-                p.mixture_thermal,f.multicomponent_data,f.pressure,T,p.xmid)
+                p.mixture_thermal,f.multicomponent_data,f.pressure,T,p.xmid,
+                isnothing(scales) ? nothing : scales.mu)
             mul!(projected_thermal,thermal.J,p.xmid)
         end
         inverseMW=0.0
@@ -1118,6 +1156,7 @@ function _counterflow_mixture_face_jacobian!(A,f,u,w)
             flux_sum=0.0
             for k in 1:n
                 dprefactor=dflux[k,m]-projected[k]+mass_correction*p.transport.diffusion[k]
+                isnothing(scales) || (dprefactor*=scales.D[k])
                 dflux[k,m]=-dx*gradient[k]*dprefactor
                 flux_sum+=dflux[k,m]
             end

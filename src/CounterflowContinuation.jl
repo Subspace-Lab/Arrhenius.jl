@@ -863,8 +863,11 @@ function _continuation_mechanism_signature(f)
 end
 function _continuation_boundary_signature(f)
     b=_continuation_base(f)
-    repr((b.fuel_temperature,b.oxidizer_temperature,b.fuel_Y,b.oxidizer_Y,b.transport_model,
+    signature=repr((b.fuel_temperature,b.oxidizer_temperature,b.fuel_Y,b.oxidizer_Y,b.transport_model,
         b.soret_enabled,b.flux_gradient_basis,b.radiation_enabled,b.boundary_emissivities,b.fixed_temperature))
+    # Preserve the exact v1 string for unscaled checkpoints.
+    isnothing(b.transport_scales) && return signature
+    return signature * ":" * bytes2hex(SHA.sha256(repr(b.transport_scales;context=:limit=>false)))
 end
 
 """Save a continuation point, tangent, grid, and next arc step to an NPZ checkpoint."""

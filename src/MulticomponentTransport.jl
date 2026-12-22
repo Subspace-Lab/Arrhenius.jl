@@ -448,6 +448,10 @@ but no species heat capacities or coupled multicomponent matrix solve.
 """
 function mixture_thermal_diffusion!(w::MixtureThermalDiffusionWorkspace,
                                     data::MultiTransportData,P,T,X)
+    return _mixture_thermal_diffusion!(w,data,P,T,X)
+end
+
+function _mixture_thermal_diffusion!(w,data,P,T,X,mu_scale=nothing)
     n=length(data.molecular_weights)
     length(X) == length(w.X) == n || throw(DimensionMismatch("transport species size mismatch"))
     isfinite(P) && P>0 && isfinite(T) && T>0 || throw(ArgumentError("positive finite P and T required"))
@@ -464,6 +468,7 @@ function mixture_thermal_diffusion!(w::MixtureThermalDiffusionWorkspace,
             p=p*logT+data.viscosity_poly[i,k]
         end
         w.viscosity[k]=(sqrt(sqrtT)*p)^2
+        isnothing(mu_scale) || (w.viscosity[k]*=mu_scale[k])
         w.thermal_diffusion[k]=0
     end
     @inbounds for j in 1:n, k in j:n
@@ -564,8 +569,8 @@ end
 # Differentiate the same pair kernel as mixture_thermal_diffusion!. With
 # symmetric pair weights H and zero diagonal the unscaled Soret numerator is
 # Y .* (H*a) - a .* (H*Y). Keep all dense scratch local to a single face.
-function _mixture_soret_derivatives!(out,H,product,w,data,P,T,X)
-    mixture_thermal_diffusion!(w,data,P,T,X)
+function _mixture_soret_derivatives!(out,H,product,w,data,P,T,X,mu_scale=nothing)
+    _mixture_thermal_diffusion!(w,data,P,T,X,mu_scale)
     mw=data.molecular_weights; n=length(mw); mass=dot(mw,X)
     logT=log(T)
     @inbounds for k in 1:n
