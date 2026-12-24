@@ -28,7 +28,8 @@ struct IonizedFlameWorkspace{K,C}
     conservative::C
 end
 
-function FlameWorkspace(f::IonizedFlame)
+function FlameWorkspace(f::IonizedFlame; linear_solver::Symbol=:banded)
+    _check_flame_linear_solver(f,linear_solver)
     n, N = f.gas.n_species, length(f.grid)
     B = n + 3
     return IonizedFlameWorkspace(

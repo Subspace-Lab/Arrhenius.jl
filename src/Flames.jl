@@ -21,6 +21,7 @@ mutable struct FreeFlame{G<:Solution} <: AbstractPremixedFlame
     multicomponent_data::Union{Nothing,MultiTransportData}
     flux_gradient_basis::Symbol
     discretization::Symbol
+    transport_scales::Union{Nothing,NamedTuple{(:D,:lambda,:mu),NTuple{3,Vector{Float64}}}}
     workspace::Any
 end
 
@@ -46,6 +47,7 @@ mutable struct BurnerFlame{G<:Solution} <: AbstractPremixedFlame
     multicomponent_data::Union{Nothing,MultiTransportData}
     flux_gradient_basis::Symbol
     discretization::Symbol
+    transport_scales::Union{Nothing,NamedTuple{(:D,:lambda,:mu),NTuple{3,Vector{Float64}}}}
     workspace::Any
 end
 
@@ -58,16 +60,17 @@ Initialization uses native constant-enthalpy chemical equilibrium. Call `solve!`
 to solve the species and energy equations with adaptive grid refinement.
 `discretization=:finite_difference` is the default and matches Cantera's
 original discretization. `:conservative` uses shared finite-volume species and
-total enthalpy fluxes.
+total enthalpy fluxes. Use `transport_scales` as in [`set_transport!`](@ref).
 """
 function FreeFlame(gas::Solution; T=300.0, P=one_atm, X, width=0.03, grid=nothing,
         transport_model=gas.trans.model==:ionized_gas ? :ionized_gas : :mixture_averaged,
         multicomponent_data=nothing, soret=false,flux_gradient_basis=:mole,
-        discretization=:finite_difference)
+        discretization=:finite_difference,transport_scales=nothing)
     discretization = Symbol(discretization)
     discretization in (:finite_difference,:conservative) ||
         throw(ArgumentError("discretization must be :finite_difference or :conservative"))
     if gas.trans.model == :ionized_gas
+        isnothing(transport_scales) || throw(ArgumentError("ionized flames do not support transport_scales"))
         Symbol(transport_model)==:ionized_gas && !soret && multicomponent_data===nothing && flux_gradient_basis==:mole ||
             throw(ArgumentError("ionized flames require ionized transport with mole gradients and no Soret or external transport data"))
         return IonizedFlame(gas;kind=:free,T,P,X,width,grid,discretization)
@@ -94,8 +97,8 @@ function FreeFlame(gas::Solution; T=300.0, P=one_atm, X, width=0.03, grid=nothin
     end
     anchor = clamp(argmin(abs.(state[1,:] .- (.75*T+.25*eq.T)/1000)),2,length(z)-1)
     flame = FreeFlame(gas,z,Float64(P),Float64(T),y,state,anchor,
-        1000*state[1,anchor],argmax(y),false,:mixture_averaged,false,nothing,:mole,discretization,nothing)
-    return set_transport!(flame,transport_model; data=multicomponent_data,soret,flux_gradient_basis)
+        1000*state[1,anchor],argmax(y),false,:mixture_averaged,false,nothing,:mole,discretization,nothing,nothing)
+    return set_transport!(flame,transport_model; data=multicomponent_data,soret,flux_gradient_basis,transport_scales)
 end
 
 """
@@ -106,20 +109,21 @@ kg/(m² s). The energy equation is enabled unless `set_temperature_profile!`
 specifies a measured temperature profile.
 The default `discretization=:finite_difference` matches Cantera's original
 discretization. Use `:conservative` for finite-volume species and total enthalpy
-balances.
+balances. Use `transport_scales` as in [`set_transport!`](@ref).
 """
 function BurnerFlame(gas::Solution; mdot,T=300.0,P=one_atm,X,width=.03,grid=nothing,
         transport_model=gas.trans.model==:ionized_gas ? :ionized_gas : :mixture_averaged,
         multicomponent_data=nothing,soret=false,flux_gradient_basis=:mole,
-        discretization=:finite_difference)
+        discretization=:finite_difference,transport_scales=nothing)
     isfinite(mdot) && mdot > 0 || throw(ArgumentError("mass flux must be finite and positive"))
     if gas.trans.model == :ionized_gas
+        isnothing(transport_scales) || throw(ArgumentError("ionized flames do not support transport_scales"))
         Symbol(transport_model)==:ionized_gas && !soret && multicomponent_data===nothing && flux_gradient_basis==:mole ||
             throw(ArgumentError("ionized flames require ionized transport with mole gradients and no Soret or external transport data"))
         return IonizedFlame(gas;kind=:burner,T,P,X,width,grid,mdot,discretization)
     end
     initial_grid = isnothing(grid) ? width .* [0,.1,.2,.3,.5,.7,1] : grid
-    base = FreeFlame(gas; T,P,X,width,grid=initial_grid,transport_model,multicomponent_data,soret,flux_gradient_basis,discretization)
+    base = FreeFlame(gas; T,P,X,width,grid=initial_grid,transport_model,multicomponent_data,soret,flux_gradient_basis,discretization,transport_scales)
     Teq = base.state[1,end]
     Yeq = copy(base.state[2:end-1,end])
     transition_length = (base.grid[end]-base.grid[1])/5
@@ -132,11 +136,29 @@ function BurnerFlame(gas::Solution; mdot,T=300.0,P=one_atm,X,width=.03,grid=noth
     return BurnerFlame(base.gas,base.grid,base.pressure,base.inlet_temperature,
         base.inlet_Y,base.state,base.anchor,base.fixed_temperature,
         base.dependent_species,false,Float64(mdot),Float64[],Float64[],Float64[],:full_knots,
-        base.transport_model,base.soret_enabled,base.multicomponent_data,base.flux_gradient_basis,base.discretization,nothing)
+        base.transport_model,base.soret_enabled,base.multicomponent_data,base.flux_gradient_basis,base.discretization,base.transport_scales,nothing)
+end
+
+function _validate_flame_transport_scales(gas,model,s)
+    isnothing(s) && return nothing
+    model === :mixture_averaged ||
+        throw(ArgumentError("transport_scales requires mixture-averaged transport"))
+    s isa NamedTuple && length(s)==3 && all(k->haskey(s,k),(:D,:lambda,:mu)) ||
+        throw(ArgumentError("transport_scales must have exactly the fields D, lambda and mu"))
+    function validated(v)
+        v isa AbstractVector{<:Real} && length(v)==gas.n_species && !any(x->x isa Bool,v) ||
+            throw(ArgumentError("each transport scale must be a real vector in species order"))
+        values=Float64.(collect(v))
+        all(x->isfinite(x) && x>0,values) ||
+            throw(ArgumentError("transport scales must be finite and positive"))
+        return values
+    end
+    return (D=validated(s.D),lambda=validated(s.lambda),mu=validated(s.mu))
 end
 
 """
-    set_transport!(flame, model; data=flame.multicomponent_data, soret=false)
+    set_transport!(flame, model; data=flame.multicomponent_data, soret=false,
+                   flux_gradient_basis=flame.flux_gradient_basis, transport_scales=flame.transport_scales)
 
 Select `:mixture_averaged` or `:multicomponent` diffusion. Multicomponent
 diffusion and either model's Soret diffusion require `MultiTransportData`
@@ -146,9 +168,15 @@ An existing solution is retained as the initial guess for the next `solve!`.
 Enabling Soret on an adaptive prescribed-temperature grid first inserts all
 profile knots and interpolates the state, changing its policy to `:full_knots`.
 Invalid transport arguments leave the flame unchanged.
+
+For mixture-averaged transport, `transport_scales=(D=d, lambda=l, mu=m)`
+supplies positive, finite vectors in species order for diffusion, conductivity
+and viscosity (including the Soret calculation). Inputs are copied. Scales
+persist across basis and Soret changes. Pass `transport_scales=nothing` to
+clear them before or when selecting multicomponent transport.
 """
 function set_transport!(f::AbstractPremixedFlame,model;data=f.multicomponent_data,soret=false,
-        flux_gradient_basis=f.flux_gradient_basis)
+        flux_gradient_basis=f.flux_gradient_basis,transport_scales=f.transport_scales)
     model = Symbol(replace(String(model),"-"=>"_"))
     model in (:mixture_averaged,:multicomponent) || throw(ArgumentError("unknown flame transport model"))
     flux_gradient_basis = Symbol(flux_gradient_basis)
@@ -161,6 +189,7 @@ function set_transport!(f::AbstractPremixedFlame,model;data=f.multicomponent_dat
         data.species_names == f.gas.species_names && data.molecular_weights ≈ f.gas.MW ||
             throw(ArgumentError("multicomponent data must match the flame mechanism"))
     end
+    scales = _validate_flame_transport_scales(f.gas,model,transport_scales)
     if soret && f isa BurnerFlame && f.profile_grid_policy == :adaptive
         # Validate transport first; profile/state transfer then preserves every knot.
         set_temperature_profile!(f,f.profile_positions,f.profile_temperatures;
@@ -168,6 +197,7 @@ function set_transport!(f::AbstractPremixedFlame,model;data=f.multicomponent_dat
     end
     f.transport_model,f.soret_enabled,f.multicomponent_data = model,soret,data
     f.flux_gradient_basis = flux_gradient_basis
+    f.transport_scales = scales
     f.converged = false
     return f
 end
@@ -316,7 +346,7 @@ Base.length(nodes::_FlamePropertyNodes) = nodes.count
 @inline Base.iterate(nodes::_FlamePropertyNodes,state=1) =
     state > nodes.count ? nothing : (nodes.indices[state],state+1)
 
-struct FlameWorkspace{K}
+struct FlameWorkspace{K,S}
     kinetics::K
     transport::TransportWorkspace
     stats::Base.RefValue{PremixedStats}
@@ -334,6 +364,7 @@ struct FlameWorkspace{K}
     xmid::Vector{Float64}
     ymid::Vector{Float64}
     band::Matrix{Float64}
+    blocks::S
     perturbed::Matrix{Float64}
     residual_perturbed::Matrix{Float64}
     steps::Vector{Float64}
@@ -370,15 +401,26 @@ struct FlameWorkspace{K}
     jacobian_evals::Base.RefValue{Int}
     configuration::Tuple
 end
-function FlameWorkspace(f::AbstractPremixedFlame)
+const _BlockFlameWorkspace = FlameWorkspace{K,_CounterflowBlocks} where K
+
+function _check_flame_linear_solver(f,linear_solver)
+    linear_solver in (:banded,:block_tridiagonal) ||
+        throw(ArgumentError("unknown linear solver $linear_solver"))
+    linear_solver === :block_tridiagonal && !(f isa Union{FreeFlame,BurnerFlame}) &&
+        throw(ArgumentError("block_tridiagonal linear solver requires FreeFlame or BurnerFlame"))
+end
+
+function FlameWorkspace(f::AbstractPremixedFlame; linear_solver::Symbol=:banded)
+    _check_flame_linear_solver(f,linear_solver)
     n, N = f.gas.n_species, length(f.grid)
     # Counterflow shares the property evaluator, but has its own Newton system.
     rows, nodes = f isa _CounterflowPropertyAdapter ? (0, 0) : (n+2, N)
-    bandrows = iszero(rows) ? 0 : 6rows-2
+    blocks = linear_solver === :block_tridiagonal ? _CounterflowBlocks(rows,nodes) : nothing
+    bandsize = iszero(rows) || !isnothing(blocks) ? (0,0) : (6rows-2,rows*nodes)
     return FlameWorkspace(KineticsWorkspace(f.gas.reaction),TransportWorkspace(f.gas),Ref(_premixed_stats(f)),
         zeros(n,N),zeros(N),zeros(n,N),zeros(n,N),zeros(n,N),zeros(n),zeros(n,N-1),zeros(N-1),
         zeros(n,N-1),zeros(n),zeros(n,N+1),zeros(n),zeros(n),
-        zeros(bandrows,rows*nodes),zeros(rows,nodes),zeros(rows,nodes),zeros(N),_FlamePropertyNodes(Vector{Int}(undef,N),0),
+        zeros(bandsize),blocks,zeros(rows,nodes),zeros(rows,nodes),zeros(N),_FlamePropertyNodes(Vector{Int}(undef,N),0),
         _FlamePropertyNodes(Vector{Int}(undef,N-1),0),_FlamePropertyNodes(Vector{Int}(undef,N),0),
         zeros(n,N-1),Ref{Union{Nothing,_AutoSpeciesWorkspace}}(nothing),zeros(rows*nodes),
         zeros(n,N),zeros(N),zeros(n,N),zeros(n,N),zeros(n,N),
@@ -388,36 +430,37 @@ function FlameWorkspace(f::AbstractPremixedFlame)
             MixtureThermalDiffusionWorkspace(f.multicomponent_data) : nothing,
         [_KineticsTemperatureCache(f.gas.reaction) for _ in 1:N],
         _conservative_flame(f) ? ConservativeFlameWorkspace(n,N,f.gas) : nothing,Ref(false),
-        zeros(bandrows,rows*nodes),Ref(LinearAlgebra.BlasInt[]),Ref(100000),Ref(false),Ref(NaN),Ref(0),_flame_workspace_configuration(f))
+        zeros(bandsize),Ref(LinearAlgebra.BlasInt[]),Ref(100000),Ref(false),Ref(NaN),Ref(0),_flame_workspace_configuration(f,linear_solver))
 end
 
 # A workspace contains mutable buffers and belongs to exactly one flame.
 # Keep its full structural configuration beside it; compare references directly.
-_flame_workspace_configuration(f) = (typeof(f), f.gas, f.gas.n_species, f.transport_model,
+_flame_workspace_configuration(f, linear_solver::Symbol=:banded) = (typeof(f), f.gas, f.gas.n_species, f.transport_model,
     f.soret_enabled, f.multicomponent_data, f.flux_gradient_basis,
-    _conservative_flame(f), f.gas.species_names, f.gas.MW)
+    _conservative_flame(f), f.gas.species_names, f.gas.MW, _flame_transport_scales(f), linear_solver)
 
-function _flame_workspace_matches(w::FlameWorkspace, f)
+function _flame_workspace_matches(w::FlameWorkspace, f, linear_solver::Symbol=:banded)
     c = w.configuration
     return c[1] === typeof(f) && c[2] === f.gas && c[3] == f.gas.n_species &&
         c[4] === f.transport_model && c[5] == f.soret_enabled &&
         c[6] === f.multicomponent_data && c[7] === f.flux_gradient_basis &&
-        c[8] == _conservative_flame(f) && c[9] === f.gas.species_names && c[10] === f.gas.MW
+        c[8] == _conservative_flame(f) && c[9] === f.gas.species_names && c[10] === f.gas.MW &&
+        c[11] === _flame_transport_scales(f) && c[12] === linear_solver
 end
 
-function _take_flame_workspace(f)
-    hasproperty(f,:transport_model) || return FlameWorkspace(f)
+function _take_flame_workspace(f; linear_solver::Symbol=:banded)
+    hasproperty(f,:transport_model) || return FlameWorkspace(f;linear_solver)
     pools = f.workspace
     if !(pools isa Vector{FlameWorkspace})
         pools = FlameWorkspace[]
         f.workspace = pools
     end
     n, N = f.gas.n_species,length(f.grid)
-    idx = findfirst(w -> _flame_workspace_matches(w,f) && size(w.X)==(n,N),pools)
+    idx = findfirst(w -> _flame_workspace_matches(w,f,linear_solver) && size(w.X)==(n,N),pools)
     idx === nothing || return pools[idx]
     # Keep a small flame-local set of grid sizes for retries and ladder stages.
-    filter!(w -> _flame_workspace_matches(w,f),pools)
-    w = FlameWorkspace(f)
+    filter!(w -> _flame_workspace_matches(w,f,linear_solver),pools)
+    w = FlameWorkspace(f;linear_solver)
     push!(pools,w)
     length(pools) > 4 && deleteat!(pools,1)
     return w
@@ -468,6 +511,7 @@ end
 @inline _flame_property_stats(w::FlameWorkspace,f::Union{FreeFlame,BurnerFlame}) = w.stats[]
 @inline _flame_property_stats(w,f) = nothing
 _flame_transport_scales(f) = nothing
+_flame_transport_scales(f::Union{FreeFlame,BurnerFlame}) = f.transport_scales
 
 function _flame_properties!(w,f,u; update_transport=true,nodes=eachindex(f.grid),freeze_source=false,
         viscosity=nothing,faces=1:length(f.grid)-1,probe=false,reuse_thermo=false)
@@ -562,8 +606,10 @@ function _flame_properties!(w,f,u; update_transport=true,nodes=eachindex(f.grid)
                     end
                 end
                 if f.soret_enabled
-                    w.thermal_diffusion[:,j] .= _mixture_thermal_diffusion!(w.mixture_thermal,
-                        f.multicomponent_data,f.pressure,Tmid,w.xmid,isnothing(scales) ? nothing : scales.mu)
+                    w.thermal_diffusion[:,j] .= _mixture_thermal_diffusion!(
+                        w.mixture_thermal::MixtureThermalDiffusionWorkspace,
+                        f.multicomponent_data::MultiTransportData,f.pressure,Tmid,w.xmid,
+                        isnothing(scales) ? nothing : scales.mu)
                 end
             end
         end
@@ -655,6 +701,48 @@ function _flame_factorize!(f::Union{FreeFlame,BurnerFlame},w::FlameWorkspace,rdt
     w.jacobian_pivots[] = pivots
     w.jacobian_valid[] = true
     return pivots
+end
+
+function _factor_flame_blocks!(a::_CounterflowBlocks, f, rdt)
+    B,N = size(f.state)
+    coefficient = _flame_timescale*rdt
+    fixed_temperature = f isa BurnerFlame && !isempty(f.imposed_temperature)
+    dep_row = f.dependent_species+1
+    _factor_block_diagonals!(a) do S, j
+        if rdt != 0 && 1 < j < N
+            @inbounds for k in 1:B-1
+                fixed_temperature && k == 1 && continue
+                k == dep_row && _conservative_flame(f) && continue
+                S[k,k] -= coefficient
+            end
+        end
+    end
+end
+
+function _flame_factorize!(f::Union{FreeFlame,BurnerFlame},w::_BlockFlameWorkspace,rdt;steady_in_band=false)
+    w.jacobian_valid[] = false
+    empty!(w.jacobian_pivots[])
+    w.jacobian_rdt[] = NaN
+    _factor_flame_blocks!(w.blocks,f,rdt)
+    w.jacobian_rdt[] = rdt
+    w.jacobian_valid[] = true
+    return w.jacobian_pivots[]
+end
+
+# IonizedFlameWorkspace also uses the banded methods.
+_flame_assembly(w) = w.band
+_flame_assembly(w::_BlockFlameWorkspace) = w.blocks
+_flame_save_steady_jacobian!(w,bw) =
+    copyto!(@view(w.steady_jacobian[bw+1:end,:]),@view(w.band[bw+1:end,:]))
+_flame_save_steady_jacobian!(w::_BlockFlameWorkspace,bw) = nothing
+
+function _flame_factor_direct!(w,bw,len)
+    _,pivots = LAPACK.gbtrf!(bw,bw,len,w.band)
+    return pivots
+end
+function _flame_factor_direct!(w::_BlockFlameWorkspace,bw,len)
+    _factor_blocks!(w.blocks)
+    return w.jacobian_pivots[]
 end
 
 # Exponential-fit interpolation approaches centered interpolation on resolved
@@ -913,11 +1001,11 @@ function _flame_jacobian(f,u,w,r; previous=nothing,dt=Inf,previous_enthalpy=noth
         update_transport=false,local_property_updates=true,cantera_omission=false,
         burner_boundary_omission=cantera_omission)
     if analytic && !update_transport && _conservative_flame(f) && _conservative_flame_jacobian!(f,u,w,r;previous,dt,previous_enthalpy)
-        return w.band
+        return _flame_assembly(w)
     end
     B,N = size(u)
-    band = w.band
-    fill!(@view(band[2B:end,:]),0)
+    band = _flame_assembly(w)
+    _flame_matrix_clear!(band,B)
     kl = ku = 2*B-1
     perturbed = w.perturbed
     perturbed .= u
@@ -1262,6 +1350,18 @@ function _flame_solve_correction!(correction,band,pivots,residual,bandwidth)
     LinearAlgebra.LAPACK.gbtrs!('N',bandwidth,bandwidth,length(residual),band,pivots,correction)
     return correction
 end
+
+_flame_solve_correction!(w,pivots,residual,bw) =
+    _flame_solve_correction!(w.correction,w.band,pivots,residual,bw)
+function _flame_solve_correction!(w::_BlockFlameWorkspace,pivots,residual,bw)
+    @inbounds for i in eachindex(w.correction,residual)
+        w.correction[i] = -residual[i]
+    end
+    return _flame_backsolve!(w,pivots,w.correction,bw)
+end
+_flame_backsolve!(w,pivots,v,bw) = LAPACK.gbtrs!('N',bw,bw,length(v),w.band,pivots,v)
+_flame_backsolve!(w::_BlockFlameWorkspace,pivots,v,bw) = _solve_blocks!(w.blocks,'N',v)
+
 # Prescribed-temperature systems retain residual merit; correction merit helps
 # the coupled species and energy solve.
 _flame_correction_enabled(f) = _conservative_flame(f) &&
@@ -1363,15 +1463,15 @@ function _flame_newton!(f,w; previous=nothing,dt=Inf,maxiters=35,tolerance=1e-8,
                     # Jacobian (rdt = 0); the transient diagonal enters at
                     # factorization (SystemJacobian::updateTransient).
                     flame_residual!(rt,f,u,w)
-                    J = _flame_jacobian(f,u,w,rt; analytic,cantera_omission,burner_boundary_omission)
-                    copyto!(@view(w.steady_jacobian[bandwidth+1:end,:]),@view(J[bandwidth+1:end,:]))
+                    _flame_jacobian(f,u,w,rt; analytic,cantera_omission,burner_boundary_omission)
+                    _flame_save_steady_jacobian!(w,bandwidth)
                     w.jacobian_evals[] += 1
                     _premixed_stats(f).jacobians+=1; PREMIXED_STATS.jacobians+=1
                     pivots = _flame_factorize!(f,w,rdt;steady_in_band=true)
                 else
-                    J = _flame_jacobian(f,u,w,r; previous,dt,previous_enthalpy,analytic,cantera_omission,burner_boundary_omission)
+                    _flame_jacobian(f,u,w,r; previous,dt,previous_enthalpy,analytic,cantera_omission,burner_boundary_omission)
                     _premixed_stats(f).jacobians+=1; PREMIXED_STATS.jacobians+=1
-                    _,pivots = LinearAlgebra.LAPACK.gbtrf!(bandwidth,bandwidth,length(u),J)
+                    pivots = _flame_factor_direct!(w,bandwidth,length(u))
                 end
                 if region_enabled
                     copyto!(factored_region,current_region)
@@ -1380,7 +1480,7 @@ function _flame_newton!(f,w; previous=nothing,dt=Inf,maxiters=35,tolerance=1e-8,
                 age[] = 0
                 force_new_jacobian = false
             end
-            correction = _flame_solve_correction!(w.correction,w.band,pivots,r,bandwidth)
+            correction = _flame_solve_correction!(w,pivots,r,bandwidth)
             reshape(correction,size(u))
         catch e
             _flame_recoverable_factorization_error(e) || rethrow()
@@ -1451,7 +1551,7 @@ function _flame_newton!(f,w; previous=nothing,dt=Inf,maxiters=35,tolerance=1e-8,
             if all(isfinite,rt)
                 if correction_enabled
                     copyto!(trial_correction,vec(rt))
-                    LinearAlgebra.LAPACK.gbtrs!('N',bandwidth,bandwidth,length(u),w.band,pivots,trial_correction)
+                    _flame_backsolve!(w,pivots,trial_correction,bandwidth)
                     trial_merit = _flame_policy_correction_norm(reshape(trial_correction,size(u)),correction_weights,f,newton_options)
                     # Cantera dampStep accepts s1 < 1 or s1 < s0 and treats
                     # s1 < 1 as convergence of the Newton solve.
@@ -1530,9 +1630,10 @@ end
 function _flame_steady!(f; loglevel=0,max_time_steps=500,timestep=Ref(1e-6),tolerance=1e-8,
         clip_species=false,growth_factor=1.5,growth_strategy=:fixed_growth,step_callback=nothing,
         analytic=true,steady_callback=nothing,cantera_omission=false,
-        burner_boundary_omission=cantera_omission,newton_options=NewtonPolicyOptions())
+        burner_boundary_omission=cantera_omission,newton_options=NewtonPolicyOptions(),
+        linear_solver::Symbol=:banded)
     newton_options=_newton_policy(newton_options,newton_options.cantera_compatible)
-    w = _take_flame_workspace(f)
+    w = _take_flame_workspace(f;linear_solver)
     try
         return _flame_steady_with_workspace!(f,w;loglevel,max_time_steps,timestep,tolerance,
             clip_species,growth_factor,growth_strategy,step_callback,analytic,steady_callback,cantera_omission,burner_boundary_omission,newton_options)
@@ -1991,7 +2092,8 @@ function _auto_refine_loop!(f; refine_grid,ratio,slope,curve,prune,max_points,
         _flame_persistent_jacobian(f) && (timestep[] = initial_time_step)
         steady_ok = cantera_compatible ?
             _flame_steady!(f; loglevel, max_time_steps, timestep, tolerance, controls...) :
-            _flame_steady!(f; loglevel, max_time_steps, timestep, tolerance)
+            _flame_steady!(f; loglevel, max_time_steps, timestep, tolerance,
+                linear_solver=get(controls,:linear_solver,:banded))
         if !steady_ok && !cantera_compatible
             # The legacy Arrhenius path retries with clipped species.
             loglevel > 0 && println("Retrying ", length(f.grid), " points with clipped species")
@@ -2196,7 +2298,7 @@ function _solve_auto!(f; refine_grid,ratio,slope,curve,prune,max_points,
                 dominant = argmax(@view(f.state[2:end-1, j])) + 1
                 f.state[dominant, j] -= correction
             end
-            _flame_newton!(f, FlameWorkspace(f); require_positive = true,
+            _flame_newton!(f, FlameWorkspace(f;linear_solver=get(controls,:linear_solver,:banded)); require_positive = true,
                 minimum_iterations = 1, loglevel,
                 analytic = controls.analytic,cantera_omission=get(controls,:cantera_omission,false),
                 burner_boundary_omission=get(controls,:burner_boundary_omission,get(controls,:cantera_omission,false))) ||
@@ -2285,10 +2387,12 @@ _premixed_stats(f)=Base.ismutable(f) ? get!(() -> PremixedStats(), FLAME_STATS, 
 
 """
     solve!(flame; refine_grid=true, ratio=3, slope=0.06, curve=0.12, prune=0,
-           max_points=1000, max_time_steps=500, loglevel=0, auto=false)
+           max_points=1000, max_time_steps=500, loglevel=0, auto=false, linear_solver=:banded)
 
 Solve a native premixed flame using damped Newton iterations and implicit
-pseudo-time stepping. Failure raises an error and leaves `converged=false`.
+pseudo-time stepping. Free and burner flames can use `linear_solver=:block_tridiagonal`
+to store and factor only the three node blocks per row. The default is `:banded`.
+Failure raises an error and leaves `converged=false`.
 `cantera_compatible=true` selects the Cantera-compatible Newton policies and staged ladder
 for free and burner flames; `auto=true` is an alias. It tries the input grid and uniform
 12/24/48-point grids, retries failed-stage solves with temperature locked, then refines
@@ -2310,7 +2414,8 @@ function solve!(f::AbstractPremixedFlame; refine_grid=true,ratio=3.,slope=.06,cu
         initial_time_step=1e-5,domain_check=f isa FreeFlame,
         time_step_growth_factor=1.5,time_step_growth_strategy=:fixed_growth,
         time_step_callback=nothing,time_step_regrid=3,jacobian_mode=:auto,auto=false,
-        newton_options=nothing,cantera_compatible::Bool=auto)
+        newton_options=nothing,cantera_compatible::Bool=auto,linear_solver::Symbol=:banded)
+    _check_flame_linear_solver(f,linear_solver)
     isfinite(ratio) && ratio > 1 && 0 < slope <= 1 && 0 < curve <= 1 || throw(ArgumentError("invalid refinement criteria"))
     isfinite(prune) && prune <= min(slope,curve) || throw(ArgumentError("prune must be finite and no greater than slope or curve"))
     isfinite(initial_time_step) && initial_time_step > 0 || throw(ArgumentError("initial time step must be finite and positive"))
@@ -2325,9 +2430,9 @@ function solve!(f::AbstractPremixedFlame; refine_grid=true,ratio=3.,slope=.06,cu
     cantera_compatible && (jacobian_mode = :auto)
     analytic = jacobian_mode !== :finite_difference
     burner_boundary_omission = cantera_compatible && jacobian_mode === :auto
-    controls = (;growth_factor=time_step_growth_factor,growth_strategy=time_step_growth_strategy,
+    controls = (;linear_solver,growth_factor=time_step_growth_factor,growth_strategy=time_step_growth_strategy,
         step_callback=time_step_callback,analytic,cantera_omission=(jacobian_mode === :auto),burner_boundary_omission,newton_options)
-    _premixed_stats(f).last_solve_options=(;jacobian_mode,burner_boundary_omission,newton_options,
+    _premixed_stats(f).last_solve_options=(;linear_solver,jacobian_mode,burner_boundary_omission,newton_options,
         staged_ladder=cantera_compatible && !fixed_temperature_compat,auto,refine_grid,ratio,slope,curve,prune,
         max_points,max_time_steps,loglevel,initial_time_step,domain_check,
         time_step_growth_factor,time_step_growth_strategy,time_step_callback,time_step_regrid)
@@ -2408,7 +2513,7 @@ function solve!(f::AbstractPremixedFlame; refine_grid=true,ratio=3.,slope=.06,cu
                     dominant = argmax(@view(f.state[2:end-1,j]))+1
                     f.state[dominant,j] -= correction
                 end
-                _flame_newton!(f,FlameWorkspace(f);require_positive=true,
+                _flame_newton!(f,FlameWorkspace(f;linear_solver);require_positive=true,
                     minimum_iterations=1,loglevel,analytic,cantera_omission=(jacobian_mode === :auto),burner_boundary_omission,newton_options) ||
                     error("flame final species polishing failed on $(length(f.grid)) points")
                 refine_grid && _refine_flame!(f;ratio,slope,curve,prune,max_points) && continue

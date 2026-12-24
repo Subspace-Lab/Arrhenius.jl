@@ -372,6 +372,7 @@ end
 end
 
 function _flame_node_derivatives!(d,f,u,w,r,previous,dt,previous_enthalpy)
+    A = _flame_assembly(w)
     n,N=f.gas.n_species,length(f.grid);B=n+2;gas=f.gas;MW=gas.MW;c=w.conservative
     fill!(d.density_gradient,0);fill!(d.enthalpy_gradient,0);fill!(d.cp_gradient,0)
     @inbounds for j in 1:N
@@ -430,13 +431,13 @@ function _flame_node_derivatives!(d,f,u,w,r,previous,dt,previous_enthalpy)
                 end
                 value=factor*MW[k]*chemistry-balance*density_ratio
                 previous!==nothing && l==k+1 && (value-=_flame_timescale/dt)
-                _flame_band_add!(w.band,B,j,k+1,j,l,value)
+                _flame_band_add!(A,B,j,k+1,j,l,value)
             end
             value=-energy_flux*density_ratio-energy*d.cp_gradient[l,j]/c.cp[j]
             if previous!==nothing
                 value-=_flame_timescale/(1000c.cp[j]*dt)*d.enthalpy_gradient[l,j]
             end
-            _flame_band_add!(w.band,B,j,1,j,l,value)
+            _flame_band_add!(A,B,j,1,j,l,value)
         end
     end
     return true
@@ -566,7 +567,8 @@ function _conservative_flame_jacobian!(f,u,w,r;previous=nothing,dt=Inf,previous_
     previous!==nothing && previous_enthalpy===nothing &&
         (previous_enthalpy=_flame_previous_enthalpy!(c,f,previous))
     # LAPACK's leading fill-in rows need no initialization.
-    fill!(@view(w.band[2B:end,:]),0)
+    A = _flame_assembly(w)
+    _flame_matrix_clear!(A,B)
     _flame_node_derivatives!(d,f,u,w,r,previous,dt,previous_enthalpy) || return false
     @inbounds for face in 1:N-1
         _flame_face_derivatives!(d,f,u,w,face)
@@ -577,11 +579,11 @@ function _conservative_flame_jacobian!(f,u,w,r;previous=nothing,dt=Inf,previous_
             for other in 0:1
                 matrix=other==0 ? d.flux_left : d.flux_right
                 for l in 1:B,k in 1:n
-                    _flame_band_add!(w.band,B,node,k+1,face+other,l,factor*matrix[k+1,l])
+                    _flame_band_add!(A,B,node,k+1,face+other,l,factor*matrix[k+1,l])
                 end
                 if node>1
                     for l in 1:B
-                        _flame_band_add!(w.band,B,node,1,face+other,l,
+                        _flame_band_add!(A,B,node,1,face+other,l,
                             factor/(1000c.cp[node])*matrix[1,l])
                     end
                 end
@@ -591,42 +593,38 @@ function _conservative_flame_jacobian!(f,u,w,r;previous=nothing,dt=Inf,previous_
     # Natural outlet face F=mY and FH=mh.
     factor=-_flame_timescale/(w.rho[N]*.5*(f.grid[N]-f.grid[N-1]))
     @inbounds for k in 1:n
-        _flame_band_add!(w.band,B,N,k+1,N,k+1,factor*u[B,N])
-        _flame_band_add!(w.band,B,N,k+1,N,B,factor*u[k+1,N])
-        _flame_band_add!(w.band,B,1,k+1,1,B,f.inlet_Y[k])
+        _flame_band_add!(A,B,N,k+1,N,k+1,factor*u[B,N])
+        _flame_band_add!(A,B,N,k+1,N,B,factor*u[k+1,N])
+        _flame_band_add!(A,B,1,k+1,1,B,f.inlet_Y[k])
     end
     @inbounds for l in 1:B
         value=u[B,N]*d.enthalpy_gradient[l,N]+(l==B ? c.enthalpy[N] : 0.0)
-        _flame_band_add!(w.band,B,N,1,N,l,factor/(1000c.cp[N])*value)
+        _flame_band_add!(A,B,N,1,N,l,factor/(1000c.cp[N])*value)
     end
     # Replace algebraic rows after assembling physical balances.
     @inbounds for j in 1:N
-        for jj in max(1,j-1):min(N,j+1),l in 1:B
-            row=(j-1)*B+f.dependent_species+1;column=(jj-1)*B+l
-            w.band[4B-1+row-column,column]=0
-            if j==1 || f isa BurnerFlame && !isempty(f.imposed_temperature)
-                row=(j-1)*B+1;w.band[4B-1+row-column,column]=0
-            end
+        _flame_matrix_zero_row!(A,B,N,j,f.dependent_species+1)
+        if j==1 || f isa BurnerFlame && !isempty(f.imposed_temperature)
+            _flame_matrix_zero_row!(A,B,N,j,1)
         end
         for k in 1:n
-            _flame_band_add!(w.band,B,j,f.dependent_species+1,j,k+1,1.0)
+            _flame_band_add!(A,B,j,f.dependent_species+1,j,k+1,1.0)
         end
         if j==1 || f isa BurnerFlame && !isempty(f.imposed_temperature)
-            _flame_band_add!(w.band,B,j,1,j,1,1.0)
+            _flame_band_add!(A,B,j,1,j,1,1.0)
         end
         if f isa BurnerFlame
-            _flame_band_add!(w.band,B,j,B,j,B,1.0)
-            j>1 && _flame_band_add!(w.band,B,j,B,j-1,B,-1.0)
+            _flame_band_add!(A,B,j,B,j,B,1.0)
+            j>1 && _flame_band_add!(A,B,j,B,j-1,B,-1.0)
         elseif j==f.anchor
-            _flame_band_add!(w.band,B,j,B,j,1,1.0)
+            _flame_band_add!(A,B,j,B,j,1,1.0)
         elseif j<f.anchor
-            _flame_band_add!(w.band,B,j,B,j+1,B,1.0)
-            _flame_band_add!(w.band,B,j,B,j,B,-1.0)
+            _flame_band_add!(A,B,j,B,j+1,B,1.0)
+            _flame_band_add!(A,B,j,B,j,B,-1.0)
         else
-            _flame_band_add!(w.band,B,j,B,j,B,1.0)
-            _flame_band_add!(w.band,B,j,B,j-1,B,-1.0)
+            _flame_band_add!(A,B,j,B,j,B,1.0)
+            _flame_band_add!(A,B,j,B,j-1,B,-1.0)
         end
     end
-    # NaN and Inf propagate through the sum of the stored band.
-    return isfinite(sum(@view(w.band[2B:end,:])))
+    return _flame_matrix_isfinite(A,B)
 end

@@ -136,6 +136,11 @@ function save_flame(path::AbstractString,f::AbstractPremixedFlame;overwrite=fals
             "discretization_utf8"=>_flame_utf8(f.discretization),
             "gradient_basis_utf8"=>_flame_utf8(f.flux_gradient_basis),
             "soret"=>[Int(f.soret_enabled)])
+        if f isa Union{FreeFlame,BurnerFlame} && !isnothing(f.transport_scales)
+            for (name,v) in pairs(f.transport_scales)
+                arrays["transport_scales_$name"] = v
+            end
+        end
         if f isa BurnerFlame
             arrays["mass_flux"] = [f.mass_flux]
             arrays["profile_grid_policy_utf8"] = _flame_utf8(f.profile_grid_policy)
@@ -220,6 +225,17 @@ function restore_flame!(f::Union{AbstractPremixedFlame,CounterflowDiffusionFlame
     return f
 end
 
+function _snapshot_transport_scales(a,f,model)
+    names = ("transport_scales_D","transport_scales_lambda","transport_scales_mu")
+    return if any(k->haskey(a,k),names)
+        all(k->haskey(a,k),names) || throw(ArgumentError("incomplete snapshot transport scales"))
+        _validate_flame_transport_scales(f.gas,model,
+            (D=a[names[1]],lambda=a[names[2]],mu=a[names[3]]))
+    else
+        nothing
+    end
+end
+
 function _restore_flame_snapshot!(f::AbstractPremixedFlame,path::AbstractString)
     arrays = npzread(path)
     text(key) = String(vec(UInt8.(arrays[key])))
@@ -255,7 +271,9 @@ function _restore_flame_snapshot!(f::AbstractPremixedFlame,path::AbstractString)
         haskey(arrays,"profile_positions") == haskey(arrays,"profile_temperatures") ||
             throw(ArgumentError("snapshot requires both profile arrays"))
     end
-    set_transport!(f,Symbol(text("transport_utf8"));soret=Bool(only(arrays["soret"])),
+    model = Symbol(text("transport_utf8"))
+    scales = _snapshot_transport_scales(arrays,f,model)
+    set_transport!(f,model;transport_scales=scales,soret=Bool(only(arrays["soret"])),
         flux_gradient_basis=Symbol(text("gradient_basis_utf8")))
     if f isa BurnerFlame
         policy = haskey(arrays,"profile_grid_policy_utf8") ? Symbol(text("profile_grid_policy_utf8")) : :full_knots
@@ -302,14 +320,7 @@ function _restore_flame_snapshot!(f::CounterflowDiffusionFlame, path::AbstractSt
     size(c) == (5,) && all(isfinite,c) && c[1]>0 && 200<=c[2]<=6000 && 200<=c[3]<=6000 &&
         c[4]>0 && c[5]>0 || throw(ArgumentError("invalid counterflow snapshot inlet conditions"))
     model = Symbol(text("transport_utf8"))
-    names = ("transport_scales_D","transport_scales_lambda","transport_scales_mu")
-    scales = if any(k->haskey(a,k),names)
-        all(k->haskey(a,k),names) || throw(ArgumentError("incomplete snapshot transport scales"))
-        _validate_counterflow_transport_scales(f.gas,model,
-            (D=a[names[1]],lambda=a[names[2]],mu=a[names[3]]))
-    else
-        nothing
-    end
+    scales = _snapshot_transport_scales(a,f,model)
     f.grid, f.state = z, u
     f.pressure, f.fuel_temperature, f.oxidizer_temperature, f.fuel_mass_flux, f.oxidizer_mass_flux = c
     f.fuel_Y, f.oxidizer_Y = a["fuel_Y"], a["oxidizer_Y"]

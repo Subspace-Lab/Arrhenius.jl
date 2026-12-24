@@ -93,7 +93,8 @@ function heat_release_rate(f::IonizedFlame)
     _ion_flame_properties!(w,f,f.state)
     return -vec(sum(w.h.*w.source;dims=1))
 end
-function set_transport!(f::IonizedFlame,model;data=nothing,soret=false,flux_gradient_basis=:mole)
+function set_transport!(f::IonizedFlame,model;data=nothing,soret=false,flux_gradient_basis=:mole,transport_scales=nothing)
+    isnothing(transport_scales) || throw(ArgumentError("ionized flames do not support transport_scales"))
     Symbol(replace(String(model),"-"=>"_"))==:ionized_gas &&
         data===nothing && soret===false && flux_gradient_basis==:mole ||
         throw(ArgumentError("ionized flames require ionized-gas mole-gradient transport without Soret"))
@@ -140,6 +141,7 @@ function _flame_bounds(f::IonizedFlame,k,B)
 end
 
 function solve!(f::IonizedFlame;kwargs...)
+    _check_flame_linear_solver(f,get(kwargs,:linear_solver,:banded))
     if f.discretization==:conservative && !f.initialized
         requested_discretization=f.discretization
         requested_field=f.field_enabled
